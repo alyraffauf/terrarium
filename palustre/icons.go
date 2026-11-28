@@ -400,6 +400,15 @@ func (api *Session) Favicon(ctx context.Context, pds string) ([]byte, error) {
 
 // UpdateListIcon preserves the rest of the record and uses its CID to prevent lost edits.
 func (api *Session) UpdateListIcon(ctx context.Context, listURI, name string, data []byte) error {
+	return api.updateListIcon(ctx, listURI, name, data, nil)
+}
+
+// EnsureBotanicalIcon fills an empty avatar and preserves an existing one.
+func (api *Session) EnsureBotanicalIcon(ctx context.Context, listURI string, kind BotanicalIcon) error {
+	return api.updateListIcon(ctx, listURI, ListTitle(listURI), nil, &kind)
+}
+
+func (api *Session) updateListIcon(ctx context.Context, listURI, name string, data []byte, kind *BotanicalIcon) error {
 	key, err := api.listRecordKey(listURI)
 	if err != nil {
 		return err
@@ -414,6 +423,15 @@ func (api *Session) UpdateListIcon(ctx context.Context, listURI, name string, da
 	list, ok := record.Value.Val.(*bsky.GraphList)
 	if !ok || list.Name != name || list.Purpose == nil || *list.Purpose != moderationListPurpose {
 		return fmt.Errorf("%w: managed list changed identity", ErrUnrelatedList)
+	}
+	if kind != nil {
+		if list.Avatar != nil {
+			return nil
+		}
+		data, err = kind.render(listURI)
+		if err != nil {
+			return err
+		}
 	}
 	digest, err := multihash.Sum(data, multihash.SHA2_256, -1)
 	if err != nil {

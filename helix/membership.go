@@ -74,12 +74,17 @@ func (api *listTarget) ensureList(ctx context.Context) error {
 
 func (api *listTarget) refreshListIcon(ctx context.Context) {
 	if api.avatar == "" {
+		if err := api.EnsureBotanicalIcon(ctx, api.listURI, palustre.Fern); err != nil {
+			slog.Warn("list icon", "error", err)
+		}
 		return
 	}
 	iconCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	icon, err := api.FetchIcon(iconCtx, api.avatar)
-	if err == nil {
+	if err != nil {
+		err = api.EnsureBotanicalIcon(ctx, api.listURI, palustre.Fern)
+	} else {
 		err = api.UpdateListIcon(iconCtx, api.listURI, api.name, icon)
 	}
 	if err != nil {

@@ -131,6 +131,9 @@ func (a *cluster) ensureDescription(ctx context.Context, description string, men
 	if err = a.api.EnsureMentionList(ctx, a.list, description, mentions, isClusterDescription, previous...); err != nil {
 		return fmt.Errorf("update cluster description: %w", err)
 	}
+	if iconErr := a.api.EnsureBotanicalIcon(ctx, a.list, palustre.Clover); iconErr != nil {
+		slog.Warn("list icon", "error", iconErr)
+	}
 	_, err = a.ExecContext(ctx, "DELETE FROM descriptions WHERE cluster=? AND text<>?", a.id, description)
 	return err
 }

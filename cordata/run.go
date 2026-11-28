@@ -444,6 +444,9 @@ func maintainPost(ctx context.Context, owner *ownerSession, view *xrpc.Client, c
 			err = owner.write(ctx, func() error { return owner.EnsurePostList(ctx, scan.list, scan.post) })
 		}
 		if err == nil {
+			if iconErr := owner.write(ctx, func() error { return owner.EnsureBotanicalIcon(ctx, scan.list, palustre.HeartLeaf) }); iconErr != nil {
+				slog.Warn("list icon", "error", iconErr)
+			}
 			err = scan.sync(ctx, owner, view, cfg.Constellation, time.Now)
 		}
 		delay := cfg.RescanInterval
