@@ -79,6 +79,13 @@ func FuzzSandboxEligibility(f *testing.F) {
 				combos[strings.Join(ids, ",")]++
 			}
 		}
+		for _, id := range targets[:2] {
+			beforeSet[id] = true
+		}
+		for _, id := range request.Targets {
+			afterSet[id] = true
+			marginal[id]++
+		}
 		slices.Sort(request.Targets)
 		result, err := api.project(t.Context(), analyticsCluster{ID: "garden", Threshold: 1, Targets: targets[:2]}, request)
 		requireOK(t, err)
@@ -169,5 +176,18 @@ func TestSandboxCandidateVerifiesFollowersAndExcludesBlockers(t *testing.T) {
 	requireOK(t, a.QueryRow("SELECT (SELECT count(*) FROM scans)+(SELECT count(*) FROM edges)+(SELECT count(*) FROM published)+(SELECT count(*) FROM watched)").Scan(&writes))
 	if writes != 0 {
 		t.Fatal("sandbox modified live membership state")
+	}
+}
+
+func TestWatchedAccountWithOverlappingFollows(t *testing.T) {
+	a := openStore(t, ":memory:")
+	configure(t, a)
+	execute(t, a, "INSERT INTO edges VALUES(?,?,?),(?,?,?)", targets[0], "other", targets[1], owner, "friend", targets[1])
+	api := analyticsAPI{reader: a.DB, service: a}
+	base := analyticsCluster{ID: "garden", Threshold: 1, Targets: targets[:2]}
+	result, err := api.project(t.Context(), base, previewRequest{Targets: targets[1:2], Threshold: 1})
+	requireOK(t, err)
+	if result.Eligible != 1 || result.Projected != 1 || result.WouldLeave != 0 || result.Targets[0].Observed != 1 || result.Targets[0].Marginal != 1 {
+		t.Fatalf("unexpected projection: %+v", result)
 	}
 }

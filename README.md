@@ -8,7 +8,7 @@ Terrarium keeps Bluesky moderation lists up to date. Give it a post, an account,
 | --- | --- | --- |
 | Everyone who liked or reposted a particular post | [Cordata](cordata/README.md) | One list for the post. Cordata removes an account once both its like and its repost are gone. |
 | Followers of individual accounts | [Helix](helix/README.md) | A separate list for each target. |
-| Accounts that follow several people in a group | [Trifolium](trifolium/README.md) | One list per group. You choose how many distinct targets an account must follow to qualify. |
+| Accounts that follow several people in a group | [Trifolium](trifolium/README.md) | One list per group, including the watched accounts themselves. You choose how many distinct targets a follower must follow to qualify. |
 | Accounts hosted on particular servers | [Capensis](capensis/README.md) | A separate list for each PDS. |
 
 For example, give Trifolium three accounts and a threshold of two. Someone who follows any two qualifies. If they unfollow one and only one remains, Trifolium removes them. Helix, Trifolium, and Capensis exclude you and anyone you follow. Cordata includes everyone who liked or reposted, including you.

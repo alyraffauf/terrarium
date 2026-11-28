@@ -66,6 +66,7 @@ func FuzzAuditSnapshots(f *testing.F) {
 			if got := pairs(t, a, "SELECT cluster||'/'||rkey,did FROM items"); !maps.Equal(got, want) {
 				t.Fatalf("step %d: got %v want %v", step, got, want)
 			}
+			execute(t, a, "INSERT OR IGNORE INTO retries(cluster,did,due) SELECT cluster,target,unixepoch()+3600 FROM cluster_targets")
 			for _, c := range lists {
 				var did string
 				var inc bool
@@ -83,6 +84,7 @@ func FuzzPublishRetry(f *testing.F) {
 	f.Fuzz(func(t *testing.T, fail bool, name uint8) {
 		a := openStore(t, ":memory:")
 		c := configure(t, a)[0]
+		execute(t, a, "INSERT INTO published SELECT cluster,target FROM cluster_targets")
 		did := fmt.Sprintf("did:example:m%d", name)
 		execute(t, a, "INSERT INTO edges VALUES(?,'a',?),(?,'b',?)", did, targets[0], did, targets[1])
 		description := fmt.Sprintf("Accounts clustered around @m%d.example.", name)
@@ -118,7 +120,7 @@ func FuzzPublishRetry(f *testing.F) {
 			if err := c.publishWithDescription(t.Context()); err == nil {
 				t.Fatal("lost failed write")
 			}
-			if len(pairs(t, a, "SELECT did,cluster FROM published")) != 0 || writes != 0 {
+			if len(pairs(t, a, "SELECT did,cluster FROM published WHERE did NOT IN (SELECT target FROM cluster_targets)")) != 0 || writes != 0 {
 				t.Fatal("committed failed write")
 			}
 			execute(t, a, "UPDATE retries SET due=0")

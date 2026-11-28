@@ -1,6 +1,6 @@
 # Trifolium
 
-Trifolium maintains one Bluesky moderation list per cluster. To qualify for a list, an account must follow at least the configured number of distinct accounts in that cluster. Trifolium excludes the list owner and accounts the owner follows.
+Trifolium maintains one Bluesky moderation list per cluster. Each list includes its watched accounts and anyone following at least the configured number of distinct accounts in that cluster. Trifolium excludes the list owner and accounts the owner follows.
 
 A direct block by a follower against a watched account excludes that follow. Trifolium excludes the blocked target from the follower’s overlap count and removes existing members who fall below their cluster’s threshold. Both changes use the configured Constellation index at startup and on a five-minute polling interval. An incomplete scan preserves the last complete snapshot for that target.
 
@@ -12,7 +12,7 @@ Set `TRIFOLIUM_IDENTIFIER` and `TRIFOLIUM_APP_PASSWORD` for the list owner. Run 
 go run ./cmd/trifolium --accounts=one.example,two.example --threshold=2 --database=trifolium.sqlite
 ```
 
-Use handles or DIDs for watched accounts. Change the accounts or threshold and restart with the same database to update the existing list. The default threshold is 2. A threshold of 1 accepts followers of any watched account. A threshold above the number of distinct watched accounts produces an empty list and logs a warning.
+Use handles or DIDs for watched accounts. Change the accounts or threshold and restart with the same database to update the existing list. The default threshold is 2. A threshold of 1 accepts followers of any watched account. A threshold above the number of distinct watched accounts qualifies only the watched accounts themselves and logs a warning.
 
 The `maintaining moderation list` startup log shows each list's AT URI. Subscribe to the list in Bluesky to use its moderation actions. Run `go run ./cmd/trifolium --help` for all flags.
 

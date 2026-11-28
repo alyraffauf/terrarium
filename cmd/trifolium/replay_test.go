@@ -108,6 +108,7 @@ func FuzzFollowReplay(f *testing.F) {
 						shared[v] = true
 					}
 				}
+				execute(t, a, "INSERT OR IGNORE INTO retries(cluster,did,due) SELECT cluster,target,unixepoch()+3600 FROM cluster_targets")
 				published := b&16 != 0
 				execute(t, a, "DELETE FROM published WHERE cluster=?", id)
 				if published {

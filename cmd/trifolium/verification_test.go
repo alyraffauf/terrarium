@@ -193,6 +193,7 @@ func FuzzResumeVerification(f *testing.F) {
 		_, err := a.setupClusters(t.Context(), map[string]clusterConfig{"garden": {Accounts: targets[:2], Threshold: 1}}, 1)
 		requireOK(t, err)
 		configure(t, a)
+		execute(t, a, "INSERT OR IGNORE INTO retries(cluster,did,due) SELECT cluster,target,unixepoch()+3600 FROM cluster_targets")
 		var member string
 		var include bool
 		change := func() error { return a.QueryRow(nextChange, "other", 2, owner).Scan(&member, &include) }

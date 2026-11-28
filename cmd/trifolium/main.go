@@ -23,7 +23,9 @@ import (
 )
 
 const nextChange = `
- WITH eligible AS (SELECT actor AS did FROM qualifying_follows JOIN cluster_targets USING(target)
+ WITH watched AS (SELECT target FROM cluster_targets WHERE cluster=?1),
+ eligible(did) AS (SELECT target FROM watched WHERE target<>?3 AND target NOT IN (SELECT target FROM edges WHERE actor=?3)
+ UNION SELECT actor AS did FROM qualifying_follows JOIN cluster_targets USING(target)
  WHERE cluster=?1 AND actor<>?3 AND actor NOT IN (SELECT target FROM edges WHERE actor=?3)
  GROUP BY actor HAVING count(DISTINCT target)>=?2),
  changes AS (
@@ -34,7 +36,7 @@ const nextChange = `
  WHERE did NOT IN (SELECT did FROM retries WHERE cluster=?1 AND due>unixepoch())
  AND (did NOT IN (SELECT did FROM eligible) OR NOT EXISTS (SELECT 1 FROM scans WHERE did=?3))
  AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN scans s ON s.did=w.did WHERE w.cluster=?1 AND w.did=changes.did)
- ORDER BY include,did LIMIT 1`
+ ORDER BY include,(did IN (SELECT target FROM watched)) DESC,did LIMIT 1`
 
 func (a *cluster) publish(ctx context.Context) error {
 	var did string
@@ -53,8 +55,8 @@ func (a *cluster) publish(ctx context.Context) error {
 		var eligible, ownerScanning bool
 		err := a.QueryRowContext(ctx, `SELECT ?1<>?2
 		AND NOT EXISTS(SELECT 1 FROM edges WHERE actor=?2 AND target=?1)
-		AND (SELECT count(DISTINCT e.target) FROM qualifying_follows e JOIN cluster_targets c USING(target)
-		     WHERE c.cluster=?3 AND e.actor=?1)>=?4,
+		AND (EXISTS(SELECT 1 FROM cluster_targets WHERE cluster=?3 AND target=?1) OR (SELECT count(DISTINCT e.target) FROM qualifying_follows e JOIN cluster_targets c USING(target)
+		     WHERE c.cluster=?3 AND e.actor=?1)>=?4),
 		    EXISTS(SELECT 1 FROM scans WHERE did=?2)`, did, a.owner, a.id, a.threshold).Scan(&eligible, &ownerScanning)
 		if err != nil {
 			return err

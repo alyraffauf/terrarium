@@ -210,12 +210,14 @@ WITH distinct_follows AS (
  SELECT followers.value AS actor, candidates.key AS target FROM json_each(?3) candidates, json_each(candidates.value) followers
  WHERE followers.value<>?2 AND followers.value NOT IN (SELECT target FROM edges WHERE actor=?2)
 
+ UNION ALL SELECT value,NULL FROM json_each(?1) WHERE value<>?2 AND value NOT IN (SELECT target FROM edges WHERE actor=?2)
 ), audiences AS (
- SELECT actor,json_group_array(target ORDER BY target) AS targets FROM distinct_follows GROUP BY actor
+ SELECT actor,json_group_array(target ORDER BY target) FILTER(WHERE target IS NOT NULL) AS targets,
+ max(CASE WHEN target IS NULL THEN actor ELSE '' END) AS watchedActor FROM distinct_follows GROUP BY actor
 )
-SELECT targets,count(*),json_group_array(actor ORDER BY actor) FILTER(WHERE position<=50) FROM (
- SELECT actor,targets,row_number() OVER(PARTITION BY targets ORDER BY actor) AS position FROM audiences
-) GROUP BY targets ORDER BY targets`
+SELECT targets,watchedActor,count(*),json_group_array(actor ORDER BY actor) FILTER(WHERE position<=50) FROM (
+ SELECT actor,targets,watchedActor,row_number() OVER(PARTITION BY targets,watchedActor ORDER BY actor) AS position FROM audiences
+ ) GROUP BY targets,watchedActor ORDER BY targets,watchedActor`
 
 func (api *analyticsAPI) project(ctx context.Context, base analyticsCluster, req previewRequest) (projection, error) {
 	result := projection{WouldJoinSample: []string{}, WouldLeaveSample: []string{}, AsOf: time.Now().UTC(), Targets: []targetStats{}, Pairs: []pairStats{}, Breadth: []breadthBucket{}, Combinations: []combination{}}
@@ -265,9 +267,9 @@ func (api *analyticsAPI) project(ctx context.Context, base analyticsCluster, req
 	pairs := map[[2]string]int{}
 	combinations := map[string]int{}
 	for rows.Next() {
-		var encoded, sample string
+		var encoded, watchedActor, sample string
 		var n int
-		if err := rows.Scan(&encoded, &n, &sample); err != nil {
+		if err := rows.Scan(&encoded, &watchedActor, &n, &sample); err != nil {
 			return result, err
 		}
 		var followed []string
@@ -285,7 +287,17 @@ func (api *analyticsAPI) project(ctx context.Context, base analyticsCluster, req
 				result.Targets[i].Observed += n
 			}
 		}
-		eligible, projected := before >= base.Threshold, len(selected) >= req.Threshold
+		watchedIndex, isWatched := proposed[watchedActor]
+		eligible, projected := baseline[watchedActor] || before >= base.Threshold, isWatched || len(selected) >= req.Threshold
+		if isWatched {
+			remaining := len(selected)
+			if slices.Contains(selected, watchedActor) {
+				remaining--
+			}
+			if remaining < req.Threshold {
+				result.Targets[watchedIndex].Marginal += n
+			}
+		}
 		if eligible {
 			result.Eligible += n
 		}
@@ -310,7 +322,7 @@ func (api *analyticsAPI) project(ctx context.Context, base analyticsCluster, req
 		breadth[len(selected)] += n
 		combinations[strings.Join(selected, "\n")] += n
 		for i, target := range selected {
-			if len(selected) == req.Threshold {
+			if !isWatched && len(selected) == req.Threshold {
 				result.Targets[proposed[target]].Marginal += n
 			}
 			for _, other := range selected[i+1:] {

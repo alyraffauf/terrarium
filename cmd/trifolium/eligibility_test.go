@@ -22,11 +22,15 @@ func FuzzPublishEligibility(f *testing.F) {
 	f.Add(byte(3), byte(3), byte(0), true)      // owner cannot join
 	f.Add(byte(3), byte(67), byte(1), false)    // block during add
 	f.Add(byte(67), byte(3), byte(1), false)    // unblock during removal
+	f.Add(byte(0), byte(0), byte(4), false)
 	f.Fuzz(func(t *testing.T, before, after, thresholdByte byte, self bool) {
 		a := openStore(t, ":memory:")
 		c := configure(t, a)[0] // garden watches targets[0] and targets[1]
 		c.threshold = int(thresholdByte%3) + 1
 		did := actor
+		if thresholdByte&4 != 0 {
+			did = targets[0]
+		}
 		if self {
 			did = owner
 		}
@@ -61,9 +65,10 @@ func FuzzPublishEligibility(f *testing.F) {
 				distinct |= 1
 			}
 			distinct &^= state >> 6
-			return !self && state&16 == 0 && bits.OnesCount8(distinct) >= c.threshold
+			return !self && state&16 == 0 && (did == targets[0] || bits.OnesCount8(distinct) >= c.threshold)
 		}
 
+		execute(t, a, "INSERT INTO retries(cluster,did,due) SELECT cluster,target,unixepoch()+3600 FROM cluster_targets WHERE target<>?", did)
 		setState(before)
 		include := qualifies(before)
 		if !include {
