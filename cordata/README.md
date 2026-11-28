@@ -1,6 +1,6 @@
 # Cordata
 
-Cordata maintains a Bluesky moderation list of accounts that liked or reposted each configured post. Each account appears once, including the list owner or someone they follow if they qualify. Undoing a like leaves the account on the list while its repost remains, and vice versa. Quote posts alone do not qualify.
+Cordata maintains a Bluesky moderation list of accounts that liked or reposted each configured post. Each account appears once. Cordata excludes the list owner and accounts they follow. Each reconciliation reads the owner’s follows from their PDS. Newly followed accounts are removed from existing lists, and an incomplete follow inventory defers membership writes. Undoing a like leaves the account on the list while its repost remains, and vice versa. Quote posts alone do not qualify.
 
 ## Run
 

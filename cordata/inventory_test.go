@@ -38,6 +38,10 @@ func TestSharedInventoryKeepsWalksSeparateAcrossPostPasses(t *testing.T) {
 	started := make(chan struct{})
 	resume := make(chan struct{})
 	client := inventoryClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("collection") == palustre.FollowCollection {
+			fmt.Fprint(w, `{"records":[]}`)
+			return
+		}
 		index := walks.Add(1)
 		if index == 1 {
 			close(started)
@@ -119,7 +123,7 @@ type inventoryTransport struct {
 }
 
 func (transport *inventoryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Path == "/xrpc/com.atproto.repo.listRecords" && req.URL.Query().Get("cursor") == "" {
+	if req.URL.Path == "/xrpc/com.atproto.repo.listRecords" && req.URL.Query().Get("collection") == palustre.ItemCollection && req.URL.Query().Get("cursor") == "" {
 		transport.walks++
 		if transport.onWalk != nil {
 			transport.onWalk()

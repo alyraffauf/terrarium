@@ -29,6 +29,7 @@ type remoteItem struct {
 	Subject string `json:"subject"`
 }
 type testRepository struct {
+	follows             map[string]bool
 	readsMu             sync.Mutex
 	postScan            postScan
 	unavailable         map[string]bool
@@ -135,6 +136,13 @@ func (repo *testRepository) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		return wire(200, reply)
 	case "com.atproto.repo.listRecords":
+		if q.Get("repo") == owner && q.Get("collection") == palustre.FollowCollection {
+			rows := []any{}
+			for did := range repo.follows {
+				rows = append(rows, map[string]any{"uri": "at://" + owner + "/" + palustre.FollowCollection + "/" + palustre.RecordKey(did), "value": map[string]string{"$type": palustre.FollowCollection, "subject": did}})
+			}
+			return wire(200, map[string]any{"records": rows})
+		}
 		if q.Get("repo") != owner || q.Get("collection") != palustre.ItemCollection {
 			return nil, fmt.Errorf("wrong collection")
 		}
@@ -502,11 +510,20 @@ func FuzzLikerVerificationHistory(f *testing.F) {
 func FuzzLikeAndRepostUnion(f *testing.F) {
 	f.Add([]byte{1, 3, 2, 0, 8, 12, 4, 0})
 	f.Add([]byte{4, 24, 9, 16, 0})
+	f.Add([]byte{3, 131, 3, 132, 4})
 	f.Fuzz(func(t *testing.T, history []byte) {
 		repo := testRepository{likes: map[string]bool{}, reposts: map[string]bool{}, links: map[string]string{}, repostLinks: map[string]string{}, items: map[string]remoteItem{}}
 		expected := map[string]bool{}
 		for _, b := range history[:min(len(history), 32)] {
-			did := fmt.Sprintf("did:example:actor%d", b>>5)
+			did := fmt.Sprintf("did:example:actor%d", (b>>5)%4)
+			if repo.follows == nil {
+				repo.follows = map[string]bool{}
+			}
+			if b&128 != 0 {
+				repo.follows[did] = true
+			} else {
+				delete(repo.follows, did)
+			}
 			delete(repo.likes, did)
 			delete(repo.reposts, did)
 			delete(repo.links, did)
@@ -526,7 +543,7 @@ func FuzzLikeAndRepostUnion(f *testing.F) {
 			if b&16 != 0 {
 				repo.links[did] = otherList
 			}
-			expected[did] = b&11 != 0 || b&20 == 4
+			expected[did] = b&128 == 0 && (b&11 != 0 || b&20 == 4)
 			if err := repo.scan(t.Context()); err != nil {
 				t.Fatal(err)
 			}

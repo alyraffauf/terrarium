@@ -18,11 +18,12 @@ type ownerInventories struct {
 }
 
 type inventoryRequest struct {
-	owner *ownerInventories
-	list  string
-	ready chan struct{}
-	items inventory
-	err   error
+	owner    *ownerInventories
+	list     string
+	ready    chan struct{}
+	excluded map[string]bool
+	items    inventory
+	err      error
 }
 
 func (owner *ownerInventories) request(list string) *inventoryRequest {
@@ -91,7 +92,17 @@ func (req *inventoryRequest) read(ctx context.Context, client *xrpc.Client) (inv
 			}
 			return nil
 		})
+		var excluded map[string]bool
+		if err == nil {
+			excluded, err = palustre.FetchFollows(ctx, client, client.Auth.Did)
+			if err == nil {
+				excluded[client.Auth.Did] = true
+			}
+		}
 		owner.mu.Lock()
+		for _, pending := range group {
+			pending.excluded = excluded
+		}
 		if err != nil {
 			for _, pending := range group {
 				pending.items = nil

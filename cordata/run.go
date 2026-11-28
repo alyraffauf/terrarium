@@ -180,14 +180,27 @@ func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Cl
 	if err != nil {
 		return err
 	}
+	for did := range partition.excluded {
+		delete(members, did)
+	}
 	subjects := maps.Clone(members)
 	for did := range items {
-		if discoveryErr == nil && !uncertain[did] {
+		if partition.excluded[did] || (discoveryErr == nil && !uncertain[did]) {
 			subjects[did] = true
 		}
 	}
 	var firstFailure error
-	for _, did := range slices.Sorted(maps.Keys(subjects)) {
+	actors := slices.Sorted(maps.Keys(subjects))
+	slices.SortStableFunc(actors, func(a, b string) int {
+		if partition.excluded[a] == partition.excluded[b] {
+			return 0
+		}
+		if partition.excluded[a] {
+			return -1
+		}
+		return 1
+	})
+	for _, did := range actors {
 		palustre.HealthProgress(ctx)
 		if err := api.write(ctx, func() error {
 			return api.Reconcile(ctx, items, palustre.Membership{Target: post, ListURI: list, DID: did, Include: members[did]})
