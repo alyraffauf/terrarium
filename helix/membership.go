@@ -41,14 +41,18 @@ func (api *listTarget) ensureList(ctx context.Context) error {
 	if name == "" {
 		name = listName(api.actor)
 	}
+	mentions := map[string]string{}
+	var oldHandleDescription string
 	if doc, err := api.Resolve(ctx, api.actor); err == nil && doc.Handle != "" {
-		name = listName(doc.Handle)
+		oldHandleDescription = listName(doc.Handle)
+		name = listName("@" + doc.Handle)
+		mentions[doc.Handle] = api.actor
 	}
 	legacy := name
 	if len(legacy) > 64 {
 		legacy = legacy[:61] + "..."
 	}
-	if err := api.EnsureList(ctx, api.listURI, name, previous, legacy, listName(api.actor)); err != nil {
+	if err := api.EnsureMentionList(ctx, api.listURI, name, mentions, nil, previous, legacy, oldHandleDescription, listName(api.actor)); err != nil {
 		return err
 	}
 	api.name = palustre.ListTitle(api.listURI)

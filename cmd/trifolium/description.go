@@ -68,39 +68,41 @@ func isClusterDescription(line string) bool {
 	return line == clusterDescription(handles)
 }
 
-func (a *cluster) desiredDescription(ctx context.Context) (string, error) {
+func (a *cluster) desiredDescription(ctx context.Context) (string, map[string]string, error) {
 	rows, err := a.QueryContext(ctx, ranking, a.id)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err = rows.Scan(&id); err != nil {
 			rows.Close()
-			return "", err
+			return "", nil, err
 		}
 		ids = append(ids, id)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var handles []string
+	mentions := map[string]string{}
 	for _, id := range ids {
 		doc, _, err := a.api.CachedDID(ctx, id)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if doc.Handle != "" {
+			mentions[doc.Handle] = id
 			handles = append(handles, "@"+doc.Handle)
 		}
 	}
-	return clusterDescription(handles), nil
+	return clusterDescription(handles), mentions, nil
 }
 
-func (a *cluster) ensureDescription(ctx context.Context, description string) error {
+func (a *cluster) ensureDescription(ctx context.Context, description string, mentions map[string]string) error {
 	// Remember attempted texts before writing so a lost response is safe to retry.
 	if _, err := a.ExecContext(ctx, "INSERT OR IGNORE INTO descriptions VALUES(?,?)", a.id, description); err != nil {
 		return err
@@ -126,7 +128,7 @@ func (a *cluster) ensureDescription(ctx context.Context, description string) err
 	if err = a.api.Refresh(ctx); err != nil {
 		return err
 	}
-	if err = a.api.EnsureClusterList(ctx, a.list, description, isClusterDescription, previous...); err != nil {
+	if err = a.api.EnsureMentionList(ctx, a.list, description, mentions, isClusterDescription, previous...); err != nil {
 		return fmt.Errorf("update cluster description: %w", err)
 	}
 	_, err = a.ExecContext(ctx, "DELETE FROM descriptions WHERE cluster=? AND text<>?", a.id, description)
@@ -135,7 +137,7 @@ func (a *cluster) ensureDescription(ctx context.Context, description string) err
 func (a *cluster) publishWithDescription(ctx context.Context) error {
 	if !time.Now().Before(a.nextDescription) {
 		const interval = 5 * time.Minute
-		description, err := a.desiredDescription(ctx)
+		description, mentions, err := a.desiredDescription(ctx)
 		lookupFailed := err != nil
 		a.descriptionRetry = palustre.ScanRetryDelay(a.descriptionRetry, interval)
 		a.nextDescription = time.Now().Add(a.descriptionRetry)
@@ -150,7 +152,7 @@ func (a *cluster) publishWithDescription(ctx context.Context) error {
 				return err
 			}
 		}
-		if err = a.ensureDescription(ctx, description); err != nil {
+		if err = a.ensureDescription(ctx, description, mentions); err != nil {
 			if !errors.Is(err, palustre.ErrListUpdate) {
 				a.listValidated = false
 				return err

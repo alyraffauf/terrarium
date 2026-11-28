@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
@@ -55,12 +56,22 @@ func (api *Session) EnsureList(ctx context.Context, listURI, description string,
 }
 
 func (api *Session) EnsurePostList(ctx context.Context, listURI, post string) error {
-	return api.ensureList(ctx, listURI, post, listIdentity{post: true})
+	uri, err := syntax.ParseATURI(post)
+	if err != nil || uri.Collection().String() != "app.bsky.feed.post" || uri.RecordKey() == "" {
+		return fmt.Errorf("invalid post URI %q", post)
+	}
+	link := "https://bsky.app/profile/" + url.PathEscape(uri.Authority().String()) + "/post/" + url.PathEscape(uri.RecordKey().String())
+	return api.ensureList(ctx, listURI, postPrefix+link, listIdentity{post: post})
 }
 
 // EnsureClusterList also recognizes old managed descriptions when the local history is unavailable.
 func (api *Session) EnsureClusterList(ctx context.Context, listURI, description string, isClusterDescription func(string) bool, previousNames ...string) error {
 	return api.ensureList(ctx, listURI, description, listIdentity{previousNames: previousNames, isPreviousDescription: isClusterDescription})
+}
+
+// EnsureMentionList annotates handles in managed prose with their resolved DIDs.
+func (api *Session) EnsureMentionList(ctx context.Context, listURI, description string, mentions map[string]string, previousDescription func(string) bool, previousNames ...string) error {
+	return api.ensureList(ctx, listURI, description, listIdentity{mentions: mentions, isPreviousDescription: previousDescription, previousNames: previousNames})
 }
 
 func (api *Session) ensureList(ctx context.Context, listURI, description string, identity listIdentity) error {
@@ -77,6 +88,12 @@ func (api *Session) ensureList(ctx context.Context, listURI, description string,
 			return err
 		}
 		list := &bsky.GraphList{LexiconTypeID: ListCollection, Name: title, Description: &description, Purpose: &purpose, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+		if identity.post != "" {
+			list.DescriptionFacets = []*bsky.RichtextFacet{postFacet(description, 0)}
+		}
+		if faceted := identity.facetMentions(list, description); faceted != nil {
+			list = faceted
+		}
 		if err := api.WaitWrite(ctx); err != nil {
 			return err
 		}

@@ -35,7 +35,7 @@ func FuzzProfileChanges(f *testing.F) {
 				t.Fatal("wrong suspension status")
 			}
 			record := w.Record("list0")
-			description = "Followers of " + w.Handle
+			description = "Followers of @" + w.Handle
 			if title == "" {
 				title, _ = record["name"].(string)
 				if title == "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/bluesky-social/indigo/api/bsky"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -53,7 +54,10 @@ func TestPostLinkAndURIProduceSamePublishedList(t *testing.T) {
 				case "/xrpc/com.atproto.repo.createRecord":
 					var in struct {
 						Repo, Rkey, Collection string
-						Record                 struct{ Name, Description, List, Subject string }
+						Record                 struct {
+							Name, Description, List, Subject string
+							DescriptionFacets                []*bsky.RichtextFacet
+						}
 					}
 					if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 						t.Error(err)
@@ -65,7 +69,12 @@ func TestPostLinkAndURIProduceSamePublishedList(t *testing.T) {
 					}
 					switch in.Collection {
 					case "app.bsky.graph.list":
-						if in.Record.Description != post || len(strings.Fields(in.Record.Name)) != 2 {
+						link := "https://bsky.app/profile/" + author + "/post/demo"
+						facets := in.Record.DescriptionFacets
+						if len(facets) != 1 || facets[0].Index == nil || facets[0].Index.ByteStart != int64(len("Liked/reposted ")) || facets[0].Index.ByteEnd != int64(len("Liked/reposted "+link)) || len(facets[0].Features) != 1 || facets[0].Features[0].RichtextFacet_Link == nil || facets[0].Features[0].RichtextFacet_Link.Uri != link {
+							t.Error("missing post link facet")
+						}
+						if in.Record.Description != "Liked/reposted "+link || len(strings.Fields(in.Record.Name)) != 2 {
 							t.Errorf("unexpected list metadata: %+v", in.Record)
 						}
 					case "app.bsky.graph.listitem":
