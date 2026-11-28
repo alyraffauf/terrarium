@@ -122,6 +122,7 @@ func run(ctx context.Context) error {
 	pace := flag.Duration("write-interval", palustre.DefaultFollowerWriteInterval, "minimum interval between list writes")
 	healthAddress := flag.String("health-address", "", "HTTP listen address for /readyz and /livez (disabled by default)")
 	metrics := flag.String("metrics-address", "", "Prometheus listen address, such as :9090 (disabled by default)")
+	analytics := flag.String("analytics-address", "", "private HTTP listener for the read-only dashboard API (disabled by default)")
 	workers := flag.Int("verification-workers", 16, "concurrent PDS verification workers")
 	flag.Parse()
 	if *workers < 1 {
@@ -186,6 +187,11 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	stopAnalytics, err := a.startAnalytics(ctx, *analytics, *path, lists)
+	if err != nil {
+		return err
+	}
+	defer stopAnalytics()
 	if err = a.prepareStream(ctx); err != nil {
 		return err
 	}

@@ -32,3 +32,6 @@ metrics:
   enabled: false
   port: 9090
 verificationWorkers: 16
+analytics:
+  enabled: false
+  port: 9091
