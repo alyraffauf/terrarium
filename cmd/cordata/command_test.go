@@ -71,10 +71,10 @@ func TestPostLinkAndURIProduceSamePublishedList(t *testing.T) {
 					case "app.bsky.graph.list":
 						link := "https://bsky.app/profile/" + author + "/post/demo"
 						facets := in.Record.DescriptionFacets
-						if len(facets) != 1 || facets[0].Index == nil || facets[0].Index.ByteStart != int64(len("Liked/reposted ")) || facets[0].Index.ByteEnd != int64(len("Liked/reposted "+link)) || len(facets[0].Features) != 1 || facets[0].Features[0].RichtextFacet_Link == nil || facets[0].Features[0].RichtextFacet_Link.Uri != link {
+						if len(facets) != 1 || facets[0].Index == nil || facets[0].Index.ByteStart != int64(len("Users who liked or reposted ")) || facets[0].Index.ByteEnd != int64(len("Users who liked or reposted "+link)) || len(facets[0].Features) != 1 || facets[0].Features[0].RichtextFacet_Link == nil || facets[0].Features[0].RichtextFacet_Link.Uri != link {
 							t.Error("missing post link facet")
 						}
-						if in.Record.Description != "Liked/reposted "+link || len(strings.Fields(in.Record.Name)) != 2 {
+						if in.Record.Description != "Users who liked or reposted "+link || len(strings.Fields(in.Record.Name)) != 2 {
 							t.Errorf("unexpected list metadata: %+v", in.Record)
 						}
 					case "app.bsky.graph.listitem":

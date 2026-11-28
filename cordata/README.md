@@ -10,7 +10,7 @@ Set `CORDATA_IDENTIFIER` and `CORDATA_APP_PASSWORD` for the list owner. Run Cord
 nix run .#cordata -- 'https://bsky.app/profile/bsky.app/post/3mzyk34ho4c27'
 ```
 
-Pass one or more Bluesky post links or AT URIs as separate arguments. Each distinct post gets its own list and retry schedule. All posts share the owner’s session and write interval. Cordata resolves a handle to a DID before choosing the list. The description reads `Liked/reposted https://bsky.app/profile/<did>/post/<record-key>`. The URL is a clickable rich-text link. It uses the author’s DID so it keeps working after a handle change. Cordata updates existing managed lists in place.
+Pass one or more Bluesky post links or AT URIs as separate arguments. Each distinct post gets its own list and retry schedule. All posts share the owner’s session and write interval. Cordata resolves a handle to a DID before choosing the list. The description reads `Users who liked or reposted https://bsky.app/profile/<did>/post/<record-key>`. The URL is a clickable rich-text link. It uses the author’s DID so it keeps working after a handle change. Cordata updates existing managed lists in place.
 
 The `maintaining list` log entry shows the list's AT URI. Subscribe to the list in Bluesky to use its moderation actions. Run `nix run .#cordata -- --help` for all options. Flags override the corresponding `CORDATA_` environment variables, which use uppercase names and underscores in place of hyphens.
 

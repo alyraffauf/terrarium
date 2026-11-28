@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-const postPrefix = "Liked/reposted "
+const postPrefix = "Users who liked or reposted "
 
 func postFacet(description string, offset int) *bsky.RichtextFacet {
 	return &bsky.RichtextFacet{Index: &bsky.RichtextFacet_ByteSlice{ByteStart: int64(offset + len(postPrefix)), ByteEnd: int64(offset + len(description))}, Features: []*bsky.RichtextFacet_Features_Elem{{RichtextFacet_Link: &bsky.RichtextFacet_Link{LexiconTypeID: "app.bsky.richtext.facet#link", Uri: strings.TrimPrefix(description, postPrefix)}}}}
@@ -23,10 +23,12 @@ func (identity listIdentity) updatePost(list *bsky.GraphList, title, text, descr
 	if list.Name != title && text != identity.post {
 		return nil, fmt.Errorf("%w: unexpected Cordata list", ErrUnrelatedList)
 	}
-	if line != identity.post && line != description {
+	legacy := "Liked/reposted " + strings.TrimPrefix(description, postPrefix)
+	managed := func(line string) bool { return line == identity.post || line == description || line == legacy }
+	if !managed(line) {
 		start = strings.LastIndex(text, "\n") + 1
 		line = text[start:]
-		if line != identity.post && line != description {
+		if !managed(line) {
 			return nil, fmt.Errorf("%w: unexpected Cordata post", ErrUnrelatedList)
 		}
 	}
