@@ -1,6 +1,6 @@
 { ... }:
 {
-  flake.lib.vendorHash = "sha256-8ZdlbubbQ/JFo2odJSeoFPyqSmGEgMg6N25CedmcdEc=";
+  flake.lib.vendorHash = "sha256-lWidO4Q8E2k2pQvhYM0y+w+S786CkfvPDrKxWyPekKo=";
   systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
   perSystem = { pkgs, self', ... }: {
     packages.default = self'.packages.capensis;
