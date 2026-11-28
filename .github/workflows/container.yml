@@ -73,8 +73,21 @@ jobs:
             exit 1
           fi
 
+  dashboard:
+    runs-on: ubuntu-latest
+    container: oven/bun:1.4.4
+    defaults:
+      run:
+        working-directory: dashboard/web
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run format:check
+      - run: bun run build
+
   containers:
-    needs: [discover, test, nix]
+    needs: [discover, test, nix, dashboard]
     runs-on: ubuntu-latest
     permissions:
       contents: read

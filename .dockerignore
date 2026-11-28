@@ -3,3 +3,5 @@ result*
 bin
 *.sqlite*
 **/*.sqlite*
+**/node_modules
+**/dist

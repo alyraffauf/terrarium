@@ -15,6 +15,8 @@ For example, give Trifolium three accounts and a threshold of two. Someone who f
 
 Each list keeps its AT URI across restarts. Its title comes from 1,024 adjective-and-noun combinations, such as `Quiet Meadow`. The description tells subscribers what the list tracks. Publishing a list and subscribing to its moderation actions are separate choices.
 
+Explore follower overlap, preview threshold changes, and check daemon progress with the [Terrarium dashboard](dashboard/README.md).
+
 ## Run a list
 
 From the repository root, inspect a daemon’s options without credentials.
@@ -33,7 +35,7 @@ Helix prints the list URIs at startup. Keep its SQLite file when you restart. Ca
 
 ## Kubernetes health checks
 
-Each Helm chart runs one replica and uses the Recreate strategy so only one process writes list records. Pods request 25m CPU and 64Mi memory and have limits of one CPU and 512Mi memory. Override these in the chart’s `resources` value.
+Each daemon chart runs one replica and uses the Recreate strategy so only one process writes list records. Pods request 25m CPU and 64Mi memory and have limits of one CPU and 512Mi memory. Override these in the chart’s `resources` value.
 
 The kubelet probes the pod on `health.port` (8081 by default), independently of the Prometheus listener. The startup probe allows up to five minutes for `/livez` to respond. After startup, three consecutive failed liveness checks ten seconds apart trigger a restart. The readiness probe checks `/readyz` every five seconds while the daemon initializes and throughout its lifetime. Liveness tracks local worker progress, including remote requests that fail and enter backoff.
 

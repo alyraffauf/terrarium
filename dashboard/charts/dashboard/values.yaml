@@ -1,0 +1,18 @@
+image:
+  repository: ghcr.io/alyraffauf/terrarium/dashboard
+  tag: latest
+  pullPolicy: Always
+prometheus: ""
+trifoliumAnalytics: ""
+services:
+  trifolium: ""
+  cordata: ""
+  helix: ""
+  capensis: ""
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
