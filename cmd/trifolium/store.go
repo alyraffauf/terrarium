@@ -58,6 +58,7 @@ DELETE FROM discovery_schedule WHERE target NOT IN (SELECT target FROM watched);
 DELETE FROM discovery_cursors WHERE target NOT IN (SELECT target FROM watched);
 DELETE FROM scanning;
 DELETE FROM staged WHERE actor NOT IN (SELECT owner FROM binding) AND target NOT IN (SELECT target FROM watched);
+DELETE FROM missing_keys WHERE target NOT IN (SELECT target FROM watched);
 DELETE FROM hints WHERE target NOT IN (SELECT target FROM watched);
 DELETE FROM edges WHERE actor NOT IN (SELECT owner FROM binding) AND target NOT IN (SELECT target FROM watched);
 `)

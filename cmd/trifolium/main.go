@@ -124,7 +124,11 @@ func run(ctx context.Context) error {
 	metrics := flag.String("metrics-address", "", "Prometheus listen address, such as :9090 (disabled by default)")
 	analytics := flag.String("analytics-address", "", "private HTTP listener for the read-only dashboard API (disabled by default)")
 	workers := flag.Int("verification-workers", 16, "concurrent PDS verification workers")
+	burst := flag.Int("verification-page-burst", 4, "maximum consecutive pages per inventory claim")
 	flag.Parse()
+	if *burst < 1 {
+		return errors.New("verification-page-burst must be positive")
+	}
 	if *workers < 1 {
 		return errors.New("verification-workers must be positive")
 	}
@@ -182,7 +186,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	owner := api.Client.Auth.Did
-	a := service{constellation: index, wakeBackfill: make(chan struct{}, 1), store: store{db}, api: api, owner: owner, stream: stream, targets: map[string]bool{}, interval: *interval, http: client}
+	a := service{pageBurst: *burst, constellation: index, wakeBackfill: make(chan struct{}, 1), store: store{db}, api: api, owner: owner, stream: stream, targets: map[string]bool{}, interval: *interval, http: client}
 	lists, err := a.setupClusters(ctx, configs, *threshold)
 	if err != nil {
 		return err

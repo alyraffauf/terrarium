@@ -16,11 +16,11 @@ import (
 const followCollection = palustre.FollowCollection
 
 type verifyJob struct {
-	did, key, target string
-	id, version      int64
-	attempts         int
-	cached           bool
-	pds              string
+	did, key, target        string
+	id, version, hintCutoff int64
+	attempts                int
+	cached                  bool
+	pds                     string
 }
 
 type verificationLane int
@@ -61,6 +61,11 @@ func (a *service) claim(ctx context.Context, lane verificationLane) (j verifyJob
 		}
 		if err != nil {
 			return err
+		}
+		if j.id == 0 {
+			if err = tx.QueryRow("SELECT coalesce(max(id),0) FROM hints").Scan(&j.hintCutoff); err != nil {
+				return err
+			}
 		}
 		_, err = tx.Exec("INSERT INTO scanning VALUES(?)", j.did)
 		return err
@@ -173,7 +178,7 @@ func (a *service) verifyOnPDS(ctx context.Context, c *xrpc.Client, j verifyJob, 
 			if j.id == 0 {
 				return a.savePage(ctx, j, "", "", nil)
 			}
-			_, err = a.ExecContext(ctx, "DELETE FROM hints WHERE id=?", j.id)
+			err = a.finishHint(ctx, j, false)
 			if err == nil {
 				verifiedHints.Inc()
 			}
@@ -181,7 +186,22 @@ func (a *service) verifyOnPDS(ctx context.Context, c *xrpc.Client, j verifyJob, 
 		}
 	}
 	if j.id == 0 {
-		return a.scanPage(ctx, c, j)
+		for page := 0; page < max(1, a.pageBurst); page++ {
+			if err := a.scanPage(ctx, c, j); err != nil {
+				return err
+			}
+			if page+1 >= a.pageBurst {
+				break
+			}
+			var more bool
+			if err := a.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pages JOIN scans USING(did,version) WHERE did=? AND version=? AND pds=? AND continuation=1 AND due<=unixepoch())`, j.did, j.version, c.Host).Scan(&more); err != nil {
+				return err
+			}
+			if !more {
+				break
+			}
+		}
+		return nil
 	}
 	err := a.checkHint(ctx, c, j)
 	if err == nil {
@@ -214,10 +234,31 @@ func (a *service) checkHint(ctx context.Context, c *xrpc.Client, j verifyJob) er
 		}
 		matches = subject == j.target
 	}
+	return a.finishHint(ctx, j, matches)
+}
+
+func (a *service) finishHint(ctx context.Context, j verifyJob, matches bool) error {
 	return a.transaction(ctx, func(tx *sql.Tx) error {
 		// A Jetstream mutation deletes this exact hint, invalidating an older HTTP response.
+		var current bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM hints WHERE id=?)", j.id).Scan(&current); err != nil || !current {
+			return err
+		}
 		if matches {
-			if _, err := tx.Exec("INSERT OR REPLACE INTO edges SELECT did,rkey,target FROM hints WHERE id=?", j.id); err != nil {
+			if _, err := tx.Exec("INSERT OR REPLACE INTO edges VALUES(?,?,?)", j.did, j.key, j.target); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("INSERT OR REPLACE INTO staged SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM pages WHERE did=?)", j.did, j.key, j.target, j.did); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("DELETE FROM missing_keys WHERE did=? AND target=?", j.did, j.target); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec("DELETE FROM edges WHERE actor=? AND rkey=? AND target=?", j.did, j.key, j.target); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("DELETE FROM staged WHERE actor=? AND rkey=? AND target=?", j.did, j.key, j.target); err != nil {
 				return err
 			}
 		}
@@ -274,6 +315,12 @@ func (a *service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 		if current != j.version {
 			return nil
 		}
+		cutoff := j.hintCutoff
+		if cursor != "" {
+			if err := tx.QueryRow("SELECT hint_cutoff FROM pages WHERE did=? AND version=?", j.did, j.version).Scan(&cutoff); err != nil {
+				return err
+			}
+		}
 		if cursor == "" {
 			if err := clearPages(tx, j.did); err != nil {
 				return err
@@ -300,12 +347,15 @@ func (a *service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 			if _, err := tx.Exec("INSERT OR REPLACE INTO edges VALUES(?,?,?)", j.did, key, target); err != nil {
 				return err
 			}
+			if _, err := tx.Exec("DELETE FROM hints WHERE did=? AND rkey=? AND target=? AND id<=?", j.did, key, target, j.hintCutoff); err != nil {
+				return err
+			}
 			if _, err := tx.Exec("INSERT OR REPLACE INTO staged VALUES(?,?,?)", j.did, key, target); err != nil {
 				return err
 			}
 		}
 		if nextCursor != "" {
-			if _, err := tx.Exec("INSERT OR REPLACE INTO pages(did,version,cursor,pds) VALUES(?,?,?,?)", j.did, j.version, nextCursor, j.pds); err != nil {
+			if _, err := tx.Exec("INSERT OR REPLACE INTO pages(did,version,cursor,pds,hint_cutoff) VALUES(?,?,?,?,?)", j.did, j.version, nextCursor, j.pds, cutoff); err != nil {
 				return err
 			}
 			accepted = true
@@ -317,6 +367,9 @@ func (a *service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 			return err
 		}
 		if _, err := tx.Exec("INSERT OR REPLACE INTO edges SELECT * FROM staged WHERE actor=?", j.did); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM hints WHERE did=?1 AND id<=?2 AND target NOT IN (SELECT target FROM partial_targets WHERE did=?1)`, j.did, cutoff); err != nil {
 			return err
 		}
 		if err := clearPages(tx, j.did); err != nil {

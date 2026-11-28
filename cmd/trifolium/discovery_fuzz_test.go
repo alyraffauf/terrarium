@@ -25,6 +25,7 @@ func FuzzIndexCandidatesAgainstRepos(f *testing.F) {
 		configure(t, a)
 		target := targets[0]
 		followers, links := []string{}, []string{}
+		inventoried := map[string]bool{}
 		repositories := map[string]bool{}
 		want := map[string]string{}
 		for i, bits := range evidence[:min(len(evidence), 12)] {
@@ -85,6 +86,7 @@ func FuzzIndexCandidatesAgainstRepos(f *testing.F) {
 					}
 					body = row
 				} else {
+					inventoried[did] = true
 					rows := []any{}
 					if repositories[did] {
 						rows = append(rows, row)
@@ -108,9 +110,19 @@ func FuzzIndexCandidatesAgainstRepos(f *testing.F) {
 		if got := pairs(t, a, "SELECT actor,target FROM edges"); len(got) != 0 {
 			t.Fatalf("unverified index entries %v", got)
 		}
-		jobs := len(followers) + len(links)
-		for i := 0; i < jobs; i++ {
-			requireOK(t, a.verify(t.Context(), workerLane(i)))
+		execute(t, a, "UPDATE missing_keys SET due=unixepoch()-1")
+		for i := 0; i <= len(followers)+len(links); i++ {
+			requireOK(t, a.sweepRecords(t.Context()))
+			err := a.verify(t.Context(), workerLane(i))
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
+			requireOK(t, err)
+		}
+		for _, did := range links {
+			if repositories[did] && inventoried[did] {
+				t.Fatalf("redundant inventory for confirmed backlink %s", did)
+			}
 		}
 		if err := a.verify(t.Context(), hintLane); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("queue not drained: %v", err)

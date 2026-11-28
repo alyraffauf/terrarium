@@ -175,10 +175,11 @@ func FuzzLegacyRestart(f *testing.F) {
 			} else {
 				var actual int64
 				requireOK(t, a.QueryRow("SELECT due FROM discovery_schedule LIMIT 1").Scan(&actual))
+				a.interval = 24 * time.Hour
 				delay, err := a.backfillStep(t.Context())
 				requireOK(t, err)
 				remaining := time.Until(time.Unix(actual, 0))
-				if delay < time.Minute*59 || delay < remaining-time.Second || delay > remaining+time.Second {
+				if remaining < 59*time.Minute || delay < time.Minute-time.Second || delay > time.Minute {
 					t.Fatalf("restart delay %s for remaining %s", delay, remaining)
 				}
 			}

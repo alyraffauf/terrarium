@@ -26,8 +26,10 @@ type service struct {
 	owner, stream, constellation string
 	targets                      map[string]bool
 
-	interval time.Duration
-	http     *http.Client
+	nextSweep time.Time
+	pageBurst int
+	interval  time.Duration
+	http      *http.Client
 }
 
 type backlink struct {
@@ -118,9 +120,12 @@ func (a *service) saveDiscoveryPage(ctx context.Context, job discoveryJob, next 
 		for _, record := range records {
 			var err error
 			if job.backlinks {
-				_, err = tx.Exec("INSERT OR IGNORE INTO hints(did,rkey,target) VALUES(?,?,?)", record.DID, record.Rkey, job.target)
+				_, err = tx.Exec(`INSERT OR IGNORE INTO hints(did,rkey,target)
+ SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM edges e JOIN record_checks c USING(actor,rkey) WHERE e.actor=?1 AND e.rkey=?2 AND e.target=?3 AND c.checked>unixepoch()-?4)`, record.DID, record.Rkey, job.target, max(1, int64(a.interval.Seconds())))
 			} else {
-				_, err = tx.Exec("INSERT OR IGNORE INTO scans(did) VALUES(?)", record.DID)
+				// Give the backlink index time to supply the key before falling back to a repository inventory.
+				_, err = tx.Exec(`INSERT OR IGNORE INTO missing_keys(did,target,due)
+SELECT ?1,?2,unixepoch()+120 WHERE NOT EXISTS(SELECT 1 FROM edges WHERE actor=?1 AND target=?2)`, record.DID, job.target)
 			}
 			if err != nil {
 				return err
@@ -185,17 +190,24 @@ func (a *service) backfillStep(ctx context.Context) (time.Duration, error) {
 			return err
 		}
 		changed, err := res.RowsAffected()
-		if err != nil || changed == 0 {
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec("INSERT OR IGNORE INTO scans(did) SELECT DISTINCT actor FROM edges"); err != nil {
-			return err
+		if changed != 0 {
+			if _, err = tx.Exec("INSERT OR IGNORE INTO scans(did) VALUES(?)", a.owner); err != nil {
+				return err
+			}
 		}
-		_, err = tx.Exec("INSERT OR IGNORE INTO scans(did) VALUES(?)", a.owner)
-		return err
+		return nil
 	})
 	if err != nil {
 		return 0, err
+	}
+	if !now.Before(a.nextSweep) {
+		if err = a.sweepRecords(ctx); err != nil {
+			return 0, err
+		}
+		a.nextSweep = now.Add(min(time.Minute, max(time.Second, a.interval)))
 	}
 
 	var job discoveryJob
@@ -209,8 +221,44 @@ func (a *service) backfillStep(ctx context.Context) (time.Duration, error) {
 		if err := a.QueryRowContext(ctx, "SELECT due FROM inventory_schedule WHERE id=1").Scan(&nextInventory); err != nil {
 			return 0, err
 		}
-		return time.Until(time.Unix(min(job.due, nextInventory), 0)), nil
+		return min(time.Until(a.nextSweep), time.Until(time.Unix(min(job.due, nextInventory), 0))), nil
 	}
 	next, records, pageErr := a.fetchDiscoveryPage(ctx, job)
 	return 0, a.saveDiscoveryPage(ctx, job, next, records, pageErr, time.Now())
+}
+
+// Walk the oldest known keys in batches sized for one sweep per rescan interval.
+// A queued key keeps its own retry deadline until verification succeeds.
+func (a *service) sweepRecords(ctx context.Context) error {
+	return a.transaction(ctx, func(tx *sql.Tx) error {
+		// A pending hint can satisfy a keyless observation. If its PDS stays
+		// unavailable, allow recovery by inventory after a full rescan interval.
+		seconds := max(1, int64(a.interval.Seconds()))
+		_, err := tx.Exec(`CREATE TEMP TABLE IF NOT EXISTS fallback_batch(did,target); DELETE FROM fallback_batch;`)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO fallback_batch SELECT m.did,m.target FROM missing_keys m WHERE due<=unixepoch()
+    AND (due<=unixepoch()-? OR NOT EXISTS(SELECT 1 FROM hints h WHERE h.did=m.did AND h.target=m.target)) ORDER BY due LIMIT 1024`, seconds)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT OR IGNORE INTO scans(did) SELECT DISTINCT b.did FROM fallback_batch b WHERE NOT EXISTS(SELECT 1 FROM edges e WHERE e.actor=b.did AND e.target=b.target);
+    DELETE FROM missing_keys WHERE (did,target) IN (SELECT did,target FROM fallback_batch);`)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`CREATE TEMP TABLE IF NOT EXISTS recheck_batch(actor,rkey,target); DELETE FROM recheck_batch;`)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO recheck_batch SELECT c.actor,c.rkey,e.target FROM record_checks c JOIN edges e USING(actor,rkey)
+    WHERE c.checked<=unixepoch()-?1 AND c.actor<>?2 ORDER BY c.checked LIMIT (SELECT max(1,min(1024,1+count(*)*min(60,?1)/?1)) FROM record_checks)`, seconds, a.owner)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT OR IGNORE INTO hints(did,rkey,target) SELECT actor,rkey,target FROM recheck_batch;
+    UPDATE record_checks SET checked=unixepoch() WHERE (actor,rkey) IN (SELECT actor,rkey FROM recheck_batch);`)
+		return err
+	})
 }

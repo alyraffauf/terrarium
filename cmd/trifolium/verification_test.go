@@ -360,3 +360,24 @@ func TestClaimReservesLanesAndPrioritizesOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestCompletedInventoryPreservesLaterHints(t *testing.T) {
+	a := openStore(t, ":memory:")
+	configure(t, a)
+	hint := func(key string) {
+		execute(t, a, "INSERT INTO hints(did,rkey,target) VALUES(?,?,?)", actor, key, targets[0])
+	}
+	hint("prior")
+	execute(t, a, "INSERT INTO scans(did) VALUES(?)", actor)
+	first, err := a.claim(t.Context(), freshLane)
+	requireOK(t, err)
+	requireOK(t, a.savePage(t.Context(), first, "", "next", nil))
+	execute(t, a, "DELETE FROM scanning")
+	hint("later")
+	last, err := a.claim(t.Context(), continuationLane)
+	requireOK(t, err)
+	requireOK(t, a.savePage(t.Context(), last, "next", "", nil))
+	if got := pairs(t, a, "SELECT rkey,target FROM hints"); !maps.Equal(got, map[string]string{"later": targets[0]}) {
+		t.Fatalf("remaining hints %v", got)
+	}
+}
