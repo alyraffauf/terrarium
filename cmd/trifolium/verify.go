@@ -29,9 +29,13 @@ const (
 	freshLane verificationLane = iota
 	continuationLane
 	hintLane
+	firstPassLane
 )
 
 func workerLane(index int) verificationLane {
+	if index == 3 {
+		return firstPassLane
+	}
 	return [...]verificationLane{continuationLane, freshLane, continuationLane, hintLane}[index%4]
 }
 
@@ -48,6 +52,20 @@ func (a *service) claim(ctx context.Context, lane verificationLane) (j verifyJob
 			return tx.QueryRow(`SELECT did,version,attempts FROM scans WHERE continuation=? AND due<=unixepoch() AND did NOT IN(SELECT did FROM scanning) ORDER BY due,rowid LIMIT 1`, continuation).Scan(&j.did, &j.version, &j.attempts)
 		}
 		err := owner()
+		if lane == firstPassLane {
+			if errors.Is(err, sql.ErrNoRows) {
+				err = tx.QueryRow(`SELECT h.id,h.did,h.rkey,h.target,h.attempts
+FROM verification_first_pass p JOIN hints h ON h.id=(
+ SELECT q.id FROM hints q
+ WHERE q.target=p.target AND q.attempts=0 AND q.due<=unixepoch()
+   AND q.did NOT IN(SELECT did FROM scanning)
+   AND NOT EXISTS(SELECT 1 FROM edges WHERE actor=q.did AND target=q.target)
+ ORDER BY q.due,q.id LIMIT 1
+)
+WHERE p.completed IS NULL ORDER BY h.due,h.id LIMIT 1`).Scan(&j.id, &j.did, &j.key, &j.target, &j.attempts)
+			}
+			lane = hintLane
+		}
 		order := [...]verificationLane{lane, (lane + 1) % 3, (lane + 2) % 3}
 		for _, choice := range order {
 			if !errors.Is(err, sql.ErrNoRows) {

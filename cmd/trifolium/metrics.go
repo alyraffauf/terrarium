@@ -27,5 +27,14 @@ func queueAges(db *sql.DB) []palustre.QueueGauge {
 			return age, err
 		}})
 	}
-	return gauges
+	return append(gauges, palustre.QueueGauge{
+		Name: "terrarium_verification_last_first_hundred_seconds",
+		Help: "Configuration-to-100-distinct-followers duration for the latest measured watched target, or -1 before a measurement.",
+		Read: func(ctx context.Context) (int64, error) {
+			var seconds int64
+			err := db.QueryRowContext(ctx, `SELECT coalesce((SELECT completed-started FROM verification_first_pass
+ WHERE started IS NOT NULL AND completed IS NOT NULL ORDER BY completed DESC,target LIMIT 1),-1)`).Scan(&seconds)
+			return seconds, err
+		},
+	})
 }

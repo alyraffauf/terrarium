@@ -37,6 +37,10 @@ func configureStore(tx *sql.Tx, owner string, targets map[string]bool) error {
 	// Existing paginated inventories did not check their earlier pages for newly
 	// added targets. Keep those targets' independently verified edges on completion.
 	for did := range targets {
+		if _, err = tx.Exec(`INSERT INTO verification_first_pass(target,started)
+SELECT ?1,unixepoch() WHERE NOT EXISTS(SELECT 1 FROM watched WHERE target=?1)`, did); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(`INSERT OR IGNORE INTO partial_targets SELECT did,? FROM pages
  WHERE did<>? AND NOT EXISTS(SELECT 1 FROM watched WHERE target=?)`, did, owner, did); err != nil {
 			return err
@@ -54,6 +58,7 @@ func configureStore(tx *sql.Tx, owner string, targets map[string]bool) error {
 		}
 	}
 	_, err = tx.Exec(`
+DELETE FROM verification_first_pass WHERE target NOT IN (SELECT target FROM watched);
 DELETE FROM discovery_schedule WHERE target NOT IN (SELECT target FROM watched);
 DELETE FROM discovery_cursors WHERE target NOT IN (SELECT target FROM watched);
 DELETE FROM scanning;
