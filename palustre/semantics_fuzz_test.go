@@ -311,7 +311,7 @@ func FuzzFavicon(f *testing.F) {
 			w.Write(data.Bytes())
 		}))
 		defer foreign.Close()
-		foreignURL := strings.Replace(foreign.URL, "127.0.0.1", "[::ffff:127.0.0.1]", 1)
+		foreignURL := strings.Replace(foreign.URL, "127.0.0.1", "localhost", 1)
 		server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/":
@@ -338,7 +338,7 @@ func FuzzFavicon(f *testing.F) {
 			}
 		}))
 		defer server.Close()
-		got, err := (&Session{HTTP: server.Client()}).Favicon(t.Context(), strings.Replace(server.URL, "127.0.0.1", "localhost", 1))
+		got, err := (&Session{HTTP: server.Client()}).Favicon(t.Context(), server.URL)
 		if err != nil {
 			t.Fatal(err)
 		}
