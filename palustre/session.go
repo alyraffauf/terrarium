@@ -26,6 +26,7 @@ type MiniDoc struct {
 
 // session owns authentication and the write limiter shared by every list.
 type Session struct {
+	readObserver               *readObserver
 	pdsReads                   verificationReads
 	FollowInventoriesCompleted atomic.Uint64
 	identities                 identityCache

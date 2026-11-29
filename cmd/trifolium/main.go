@@ -158,6 +158,11 @@ func run(ctx context.Context) error {
 	}
 	client := health.HTTPClient()
 	api := &palustre.Session{HTTP: client, Config: palustre.Config{Identifier: *identifier, Password: password, Slingshot: resolver, WriteInterval: *pace}}
+	stopObserving, err := api.StartReadObserver(ctx, "trifolium", os.Getenv("TERRARIUM_READ_OBSERVER_URL"))
+	if err != nil {
+		return err
+	}
+	defer stopObserving()
 	configs, err := parseClusters(*rawClusters, *accounts, *threshold)
 	if err != nil {
 		return err

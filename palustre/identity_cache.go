@@ -35,6 +35,9 @@ func (api *Session) CachedDID(ctx context.Context, did string) (MiniDoc, bool, e
 		}
 	}
 	doc, err := api.RefreshDID(ctx, did)
+	if err == nil && !doc.FromDIDDocument && api.readObserver != nil {
+		api.readObserver.record("identity", api.Config.Slingshot, "blue.microcosm.identity.resolveMiniDoc", map[string]any{"identifier": did})
+	}
 	return doc, false, err
 }
 

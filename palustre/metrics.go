@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	lex "github.com/bluesky-social/indigo/lex/util"
+	"github.com/bluesky-social/indigo/xrpc"
 	"log/slog"
 	"net"
 	"net/http"
@@ -46,6 +47,9 @@ func (api *Session) metricsHandler(pending func(context.Context) (int64, error),
 func (api *Session) metricsHandlerExtra(pending func(context.Context) (int64, error), collectors []prometheus.Collector, gauges ...QueueGauge) http.Handler {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(collectors...)
+	if api.readObserver != nil {
+		registry.MustRegister(api.readObserver.deliveries)
+	}
 	latency := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "terrarium_pds_verification_read_duration_seconds",
 		Help:    "Elapsed seconds per verification XRPC read, including response decoding and errors.",
@@ -101,6 +105,9 @@ func (collector *queueCollector) Collect(ch chan<- prometheus.Metric) {
 // PDSVerificationClient measures only reads made to verify a candidate.
 // Discovery, identity resolution and publication use their original clients.
 func (api *Session) PDSVerificationClient(client lex.LexClient) lex.LexClient {
+	if public, ok := client.(*xrpc.Client); ok && api.readObserver != nil {
+		client = observedPDSClient{public, api.readObserver}
+	}
 	if histogram := api.pdsReads.Load(); histogram != nil {
 		return measuredVerificationClient{client, histogram}
 	}
