@@ -63,12 +63,28 @@ sum by (daemon) (rate(terrarium_pds_verification_read_duration_seconds_count{met
 
 The numerator includes failed page reads and pages from inventories still in progress. Helix counts an inventory when the candidate’s follow scan reaches its last page or finds all requested targets. Trifolium counts a current inventory after committing its final page or confirming the repository is inactive. Single-record checks and account status lookups contribute to their own latency histograms. Capensis and Cordata perform those checks without walking follow inventories.
 
+### Measure reads shared by Helix and Trifolium
+
+Install the `read-observer/charts/read-observer` chart with the release name `read-observer`. Set `readObserverURL` in both daemon charts to its internal Service URL, for example `http://read-observer.helix.svc:8080`. Scrape the observer’s `/metrics` endpoint. The observer compares hashes of successful public reads. Both daemons continue verifying directly with their upstreams if the observer is unavailable.
+
+After an hour of traffic, this query gives the percentage of reads for which the other daemon recently made the same request. The three windows overlap. Read each percentage separately.
+
+```promql
+100 * sum by (method, window) (
+  increase(terrarium_read_observer_cross_daemon_matches_total[1h])
+) / on (method) group_left sum by (method) (
+  increase(terrarium_read_observer_requests_total[1h]) > 0
+)
+```
+
+Check each daemon’s `terrarium_read_observation_deliveries_total` by outcome and the observer’s `terrarium_read_observer_evictions_total`. Dropped reports and early evictions can hide matches. A match identifies a possible cache hit. A change to the underlying record between reads can still require a fresh verification.
+
 ## Build and test
 
 The four daemons share one Go module. [Palustre](palustre/README.md) holds their AT Protocol clients, publication logic, and SQLite setup. Each daemon owns its membership rules and deployment files.
 
 ```sh
-nix build .#capensis .#cordata .#helix .#trifolium
+nix build .#capensis .#cordata .#helix .#trifolium .#read-observer
 nix develop -c go test ./...
 nix develop -c go vet ./...
 nix develop -c ./scripts/test-charts.sh
@@ -88,6 +104,6 @@ nix develop -c ./palustre/microcosm/generate.sh
 nix develop -c ./palustre/jetstream/generate.sh
 ```
 
-CI checks the generated files, runs the Go and Nix checks, and builds each container. Successful builds on `main` publish the images. After a Go dependency change, rebuild all four Nix packages and update the shared `vendorHash` in `flake-module.nix` if Nix reports a mismatch.
+CI checks the generated files, runs the Go and Nix checks, and builds each container. Successful builds on `main` publish the images. After a Go dependency change, rebuild the Go packages and update the shared `vendorHash` in `flake-module.nix` if Nix reports a mismatch.
 
 [MIT license](LICENSE)

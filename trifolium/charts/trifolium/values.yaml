@@ -36,3 +36,5 @@ verificationPageBurst: 4
 analytics:
   enabled: false
   port: 9091
+
+readObserverURL: ""

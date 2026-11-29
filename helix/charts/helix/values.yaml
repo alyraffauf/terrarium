@@ -33,3 +33,5 @@ resources:
 metrics:
   enabled: false
   port: 9090
+
+readObserverURL: ""

@@ -1,0 +1,12 @@
+image:
+  repository: ghcr.io/alyraffauf/terrarium/read-observer
+  tag: latest
+  pullPolicy: IfNotPresent
+capacity: 100000
+resources:
+  requests:
+    cpu: 20m
+    memory: 32Mi
+  limits:
+    cpu: 250m
+    memory: 96Mi
