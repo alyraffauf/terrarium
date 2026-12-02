@@ -76,3 +76,80 @@ func FuzzStreamRouting(f *testing.F) {
 		}
 	})
 }
+
+func FuzzReplayBatch(f *testing.F) {
+	f.Add([]byte{1, 3, 2, 3}, true)
+	f.Add([]byte{2, 3, 3, 1}, false)
+	f.Fuzz(func(t *testing.T, history []byte, interrupt bool) {
+		db, err := openStore(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		ctx := t.Context()
+		const endpoint = "wss://jet.example"
+		var batch []followers.StreamWrite
+		queued := map[string]bool{}
+		var version, seq int64
+		for i, op := range history[:min(len(history), 128)] {
+			var did string
+			if op&1 != 0 {
+				did = m.Actors[i%len(m.Actors)]
+				queued[did] = true
+			}
+			changed := op&2 != 0
+			if changed {
+				version++
+			}
+			cursor := int64(op) + 1
+			seq = max(seq, cursor)
+			batch = append(batch, followers.StreamWrite{Candidate: did, Position: followers.Checkpoint{Endpoint: endpoint, Seq: cursor}, FollowChanged: changed})
+		}
+		if len(batch) == 0 {
+			return
+		}
+		if interrupt {
+			_, err := db.conn.Exec("CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF stream_seq ON sync_state BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if db.ingestBatch(ctx, batch) == nil {
+				t.Fatal("expected checkpoint failure")
+			}
+			if _, err := db.next(ctx); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("partial queue: %v", err)
+			}
+			if got, err := db.ResumeCursor(ctx, endpoint); err != nil || got != 0 {
+				t.Fatalf("partial cursor %d: %v", got, err)
+			}
+			if _, err = db.conn.Exec("DROP TRIGGER fail_checkpoint"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.ingestBatch(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := db.ResumeCursor(ctx, endpoint); err != nil || got != seq {
+			t.Fatalf("cursor %d want %d: %v", got, seq, err)
+		}
+		if got, _, err := db.FollowVersions(ctx); err != nil || got != version {
+			t.Fatalf("version %d want %d: %v", got, version, err)
+		}
+		for {
+			work, err := db.next(ctx)
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
+			if err != nil || !queued[work.DID] {
+				t.Fatalf("unexpected job %+v: %v", work, err)
+			}
+			delete(queued, work.DID)
+			if err := db.finish(ctx, work); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(queued) > 0 {
+			t.Fatalf("missing jobs %v", queued)
+		}
+	})
+}

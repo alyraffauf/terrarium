@@ -74,7 +74,7 @@ func Run(ctx context.Context, cfg Config) (result error) {
 	collectorError := make(chan error, 1)
 	go func() {
 		defer workers.Done()
-		collector := followers.Collector{Store: db, Endpoint: cfg.Jetstream, SelectCandidate: selectCandidate}
+		collector := followers.Collector{Store: db, WriteReplayBatch: db.ingestBatch, Endpoint: cfg.Jetstream, SelectCandidate: selectCandidate}
 		if err := collector.Run(ctx); err != nil {
 			collectorError <- err
 			slog.Error("Jetstream collection failed", "error", err)

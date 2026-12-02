@@ -23,10 +23,51 @@ type StreamStore interface {
 	Ingest(ctx context.Context, candidate string, position Checkpoint, followChanged bool) error
 }
 
+type StreamWrite struct {
+	Candidate     string
+	Position      Checkpoint
+	FollowChanged bool
+}
+
+// replayBuffer belongs to one connection. Live events commit immediately.
+type replayBuffer struct {
+	StreamStore
+	writeBatch func(context.Context, []StreamWrite) error
+	pending    []StreamWrite
+	lastFlush  time.Time
+}
+
+func (b *replayBuffer) Ingest(ctx context.Context, did string, p Checkpoint, changed bool) error {
+	b.pending = append(b.pending, StreamWrite{did, p, changed})
+	if len(b.pending) >= 128 || time.Since(b.lastFlush) >= time.Second || time.Since(time.UnixMicro(p.TimeUS)) < 5*time.Second {
+		return b.flush(ctx)
+	}
+	return nil
+}
+
+func (b *replayBuffer) flush(ctx context.Context) error {
+	if len(b.pending) == 0 {
+		return nil
+	}
+	err := b.writeBatch(ctx, b.pending)
+	// On failure the connection ends and the durable cursor replays this batch.
+	b.pending = b.pending[:0]
+	b.lastFlush = time.Now()
+	return err
+}
+
+func (b *replayBuffer) RecoverStream(ctx context.Context, endpoint string, seq int64, detail string) error {
+	if err := b.flush(ctx); err != nil {
+		return err
+	}
+	return b.StreamStore.RecoverStream(ctx, endpoint, seq, detail)
+}
+
 type Collector struct {
-	Store           StreamStore
-	Endpoint        string
-	SelectCandidate func(context.Context, palustre.Event) (bool, error)
+	WriteReplayBatch func(context.Context, []StreamWrite) error
+	Store            StreamStore
+	Endpoint         string
+	SelectCandidate  func(context.Context, palustre.Event) (bool, error)
 }
 
 func (c Collector) Run(ctx context.Context) error {
@@ -61,8 +102,13 @@ func (c Collector) stream(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var buffer *replayBuffer
+	if c.WriteReplayBatch != nil {
+		buffer = &replayBuffer{StreamStore: c.Store, writeBatch: c.WriteReplayBatch}
+		c.Store = buffer
+	}
 	var lastCheckpoint time.Time
-	return palustre.Stream(ctx, c.Endpoint, cursor, func(payload []byte) error {
+	err = palustre.Stream(ctx, c.Endpoint, cursor, func(payload []byte) error {
 		saveUnrelated := time.Since(lastCheckpoint) >= time.Second
 		if err := c.IngestFrame(ctx, owner, payload, saveUnrelated); err != nil {
 			return err
@@ -72,6 +118,12 @@ func (c Collector) stream(ctx context.Context) error {
 		}
 		return nil
 	})
+	if buffer != nil {
+		if flushErr := buffer.flush(ctx); flushErr != nil {
+			return flushErr
+		}
+	}
+	return err
 }
 
 func (c Collector) IngestFrame(ctx context.Context, owner string, payload []byte, saveUnrelated bool) error {

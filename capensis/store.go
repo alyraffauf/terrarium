@@ -133,16 +133,27 @@ func (db *store) takeRescan(ctx context.Context) (bool, error) {
 
 // Event work and its checkpoint commit together, including follow invalidation.
 func (db *store) Ingest(ctx context.Context, did string, position followers.Checkpoint, followChanged bool) error {
+	return db.ingestBatch(ctx, []followers.StreamWrite{{Candidate: did, Position: position, FollowChanged: followChanged}})
+}
+
+func (db *store) ingestBatch(ctx context.Context, batch []followers.StreamWrite) error {
 	return db.transaction(ctx, func(queries *storage.Queries) error {
-		if followChanged {
-			if err := queries.DirtyFollows(ctx); err != nil {
-				return err
+		var position followers.Checkpoint
+		for _, event := range batch {
+			if event.FollowChanged {
+				if err := queries.DirtyFollows(ctx); err != nil {
+					return err
+				}
 			}
-		}
-		if did != "" {
-			if err := queries.EnqueueEvent(ctx, did); err != nil {
-				return err
+			if event.Candidate != "" {
+				if err := queries.EnqueueEvent(ctx, event.Candidate); err != nil {
+					return err
+				}
 			}
+			// A batch comes from a single connection. Replayed events can overlap.
+			position.Endpoint = event.Position.Endpoint
+			position.Seq = max(position.Seq, event.Position.Seq)
+			position.TimeUS = max(position.TimeUS, event.Position.TimeUS)
 		}
 		return queries.SaveCheckpoint(ctx, storage.SaveCheckpointParams{CursorUs: position.TimeUS, Seq: position.Seq, Endpoint: position.Endpoint})
 	})
