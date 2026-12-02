@@ -28,6 +28,7 @@ type Pending struct {
 	Generation int64
 	Attempts   int64
 	Ready      int64
+	LocalWork  int64
 }
 
 type SyncState struct {

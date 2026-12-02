@@ -27,11 +27,11 @@ INSERT INTO targets(pds,list_uri) VALUES(?,?) ON CONFLICT(pds) DO NOTHING;
 -- name: GetListTarget :one
 SELECT pds FROM targets WHERE list_uri=?;
 -- name: EnqueueEvent :exec
-INSERT INTO pending(did,ready) VALUES(?,0) ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0;
+INSERT INTO pending(did,ready,local_work) SELECT sqlc.arg(did),0,EXISTS(SELECT 1 FROM list_members WHERE did=sqlc.arg(did)) WHERE true ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work);
 -- name: QueueScan :exec
-INSERT INTO pending(did,ready) VALUES(?,unixepoch()) ON CONFLICT(did) DO UPDATE SET generation=generation+1;
+INSERT INTO pending(did,ready,local_work) VALUES(?,unixepoch(),1) ON CONFLICT(did) DO UPDATE SET generation=generation+1,local_work=1;
 -- name: QueueMembers :exec
-INSERT INTO pending(did,ready) SELECT DISTINCT did,unixepoch() FROM list_members WHERE pds=? ON CONFLICT(did) DO UPDATE SET generation=generation+1;
+INSERT INTO pending(did,ready,local_work) SELECT DISTINCT did,unixepoch(),1 FROM list_members WHERE pds=? ON CONFLICT(did) DO UPDATE SET generation=generation+1,local_work=1;
 -- name: NextJob :one
 SELECT did,generation,attempts FROM pending WHERE ready<=? ORDER BY ready,did LIMIT 1;
 -- name: FinishJob :exec
@@ -51,10 +51,10 @@ DELETE FROM new_follows;
 -- name: AddNewFollow :exec
 INSERT INTO new_follows(did) VALUES(?);
 -- name: QueueFollowChanges :exec
-INSERT INTO pending(did)
-SELECT did FROM (SELECT did FROM follows EXCEPT SELECT did FROM new_follows)
-UNION SELECT did FROM (SELECT did FROM new_follows EXCEPT SELECT did FROM follows) WHERE true
-ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0;
+INSERT INTO pending(did,local_work)
+SELECT did,1 FROM (SELECT did FROM follows EXCEPT SELECT did FROM new_follows)
+UNION SELECT did,1 FROM (SELECT did FROM new_follows EXCEPT SELECT did FROM follows) WHERE true
+ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work);
 -- name: ClearFollows :exec
 DELETE FROM follows;
 -- name: ReplaceFollows :exec
@@ -64,7 +64,7 @@ INSERT INTO follows SELECT did FROM new_follows;
 SELECT COUNT(*) FROM pending;
 
 -- name: ReadyJobs :many
-SELECT did,generation,attempts FROM pending WHERE ready<=unixepoch() ORDER BY ready,did LIMIT sqlc.arg(max_jobs);
+SELECT did,generation,attempts FROM pending WHERE local_work=sqlc.arg(local_work) AND ready<=unixepoch() ORDER BY ready,did LIMIT sqlc.arg(max_jobs);
 
 -- name: JobStillCurrent :one
 SELECT EXISTS(

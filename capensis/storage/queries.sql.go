@@ -69,7 +69,7 @@ func (q *Queries) DirtyFollows(ctx context.Context) error {
 }
 
 const enqueueEvent = `-- name: EnqueueEvent :exec
-INSERT INTO pending(did,ready) VALUES(?,0) ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0
+INSERT INTO pending(did,ready,local_work) SELECT ?1,0,EXISTS(SELECT 1 FROM list_members WHERE did=?1) WHERE true ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work)
 `
 
 func (q *Queries) EnqueueEvent(ctx context.Context, did string) error {
@@ -261,10 +261,10 @@ func (q *Queries) PendingCount(ctx context.Context) (int64, error) {
 }
 
 const queueFollowChanges = `-- name: QueueFollowChanges :exec
-INSERT INTO pending(did)
-SELECT did FROM (SELECT did FROM follows EXCEPT SELECT did FROM new_follows)
-UNION SELECT did FROM (SELECT did FROM new_follows EXCEPT SELECT did FROM follows) WHERE true
-ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0
+INSERT INTO pending(did,local_work)
+SELECT did,1 FROM (SELECT did FROM follows EXCEPT SELECT did FROM new_follows)
+UNION SELECT did,1 FROM (SELECT did FROM new_follows EXCEPT SELECT did FROM follows) WHERE true
+ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work)
 `
 
 func (q *Queries) QueueFollowChanges(ctx context.Context) error {
@@ -273,7 +273,7 @@ func (q *Queries) QueueFollowChanges(ctx context.Context) error {
 }
 
 const queueMembers = `-- name: QueueMembers :exec
-INSERT INTO pending(did,ready) SELECT DISTINCT did,unixepoch() FROM list_members WHERE pds=? ON CONFLICT(did) DO UPDATE SET generation=generation+1
+INSERT INTO pending(did,ready,local_work) SELECT DISTINCT did,unixepoch(),1 FROM list_members WHERE pds=? ON CONFLICT(did) DO UPDATE SET generation=generation+1,local_work=1
 `
 
 func (q *Queries) QueueMembers(ctx context.Context, pds string) error {
@@ -282,7 +282,7 @@ func (q *Queries) QueueMembers(ctx context.Context, pds string) error {
 }
 
 const queueScan = `-- name: QueueScan :exec
-INSERT INTO pending(did,ready) VALUES(?,unixepoch()) ON CONFLICT(did) DO UPDATE SET generation=generation+1
+INSERT INTO pending(did,ready,local_work) VALUES(?,unixepoch(),1) ON CONFLICT(did) DO UPDATE SET generation=generation+1,local_work=1
 `
 
 func (q *Queries) QueueScan(ctx context.Context, did string) error {
@@ -291,8 +291,13 @@ func (q *Queries) QueueScan(ctx context.Context, did string) error {
 }
 
 const readyJobs = `-- name: ReadyJobs :many
-SELECT did,generation,attempts FROM pending WHERE ready<=unixepoch() ORDER BY ready,did LIMIT ?1
+SELECT did,generation,attempts FROM pending WHERE local_work=?1 AND ready<=unixepoch() ORDER BY ready,did LIMIT ?2
 `
+
+type ReadyJobsParams struct {
+	LocalWork int64
+	MaxJobs   int64
+}
 
 type ReadyJobsRow struct {
 	Did        string
@@ -300,8 +305,8 @@ type ReadyJobsRow struct {
 	Attempts   int64
 }
 
-func (q *Queries) ReadyJobs(ctx context.Context, maxJobs int64) ([]ReadyJobsRow, error) {
-	rows, err := q.db.QueryContext(ctx, readyJobs, maxJobs)
+func (q *Queries) ReadyJobs(ctx context.Context, arg ReadyJobsParams) ([]ReadyJobsRow, error) {
+	rows, err := q.db.QueryContext(ctx, readyJobs, arg.LocalWork, arg.MaxJobs)
 	if err != nil {
 		return nil, err
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/gofrs/flock"
 
+	"github.com/alyraffauf/terrarium/capensis/storage"
 	"github.com/alyraffauf/terrarium/internal/followers"
 	"github.com/alyraffauf/terrarium/palustre"
 )
@@ -94,6 +95,7 @@ func Run(ctx context.Context, cfg Config) (result error) {
 	const readers = 4
 	pool := followers.NewReadPool[checkedAccount](ctx, readers, health)
 	defer pool.Close()
+	networkReads := make(map[string]bool)
 	owner := api.Client.Auth.Did
 	nextFollows := time.Time{}
 	writerCtx, done := health.Worker(ctx)
@@ -134,15 +136,32 @@ func Run(ctx context.Context, cfg Config) (result error) {
 		}
 
 		if pool.Free() > 0 {
-			rows, err := db.queries.ReadyJobs(writerCtx, readers)
-			if err != nil {
-				return err
+			// Keep one network read in flight and prefer watched-PDS work
+			// for the remaining slots. Either lane can borrow idle capacity.
+			lanes := []int64{1, 0}
+			if len(networkReads) == 0 {
+				lanes = []int64{0, 1, 0}
 			}
-			for _, row := range rows {
-				work := job{DID: row.Did, Generation: row.Generation, Attempts: int(row.Attempts)}
-				pool.Start(work.DID, func(readCtx context.Context) checkedAccount {
-					return checkAccount(readCtx, targets, owner, work, db)
-				})
+			for pass, lane := range lanes {
+				if pool.Free() == 0 {
+					break
+				}
+				rows, err := db.queries.ReadyJobs(writerCtx, storage.ReadyJobsParams{LocalWork: lane, MaxJobs: readers})
+				if err != nil {
+					return err
+				}
+				for _, row := range rows {
+					work := job{DID: row.Did, Generation: row.Generation, Attempts: int(row.Attempts)}
+					started := pool.Start(work.DID, func(readCtx context.Context) checkedAccount {
+						return checkAccount(readCtx, targets, owner, work, db)
+					})
+					if started && lane == 0 {
+						networkReads[work.DID] = true
+						if pass == 0 {
+							break
+						}
+					}
+				}
 			}
 		}
 		checked, ok := pool.Next(writerCtx, time.Second)
@@ -150,6 +169,7 @@ func Run(ctx context.Context, cfg Config) (result error) {
 			continue
 		}
 		work := checked.work
+		delete(networkReads, work.DID)
 		if err := checked.apply(writerCtx, db); err != nil {
 			if errors.Is(err, followers.ErrSnapshotSuperseded) {
 				continue
