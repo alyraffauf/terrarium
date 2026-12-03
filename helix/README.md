@@ -2,7 +2,7 @@
 
 Helix maintains a Bluesky moderation list for each watched account. Each list has a title derived from its AT URI and the description `Followers of <current handle>`. Lists exclude the owner and accounts the owner follows.
 
-Helix uses the target account's profile picture as the list icon. Icons refresh at startup and every `--rescan-interval`. Missing or unsupported images leave the existing icon unchanged. Profile-picture URLs and redirects must resolve to public addresses. Icon requests bypass HTTP proxies.
+Helix generates a fern icon for each list from its permanent AT URI. At startup and every `--rescan-interval`, Helix replaces any previous image and skips the upload if the generated icon is already in place.
 
 A direct block by a follower against a watched account excludes that follow. Helix removes existing members from that account’s list and rechecks eligibility after an unblock. Both changes use the configured Constellation index at startup and on a five-minute polling interval. An incomplete scan preserves the last complete snapshot for that target.
 
@@ -40,7 +40,7 @@ nix run .#helix -- first.example.com \
 	--list 'first.example.com=at://did:plc:YOUR_DID/app.bsky.graph.list/LIST_KEY'
 ```
 
-An existing list must belong to the owner, have the managed title and description or the legacy name `Followers of <current handle>`, and have moderation purpose. Helix saves a new binding after it verifies or creates the list. Conflicting saved bindings stop startup. AppView supplies the optional avatar. A suspended or deactivated target can still receive verified follower updates from Constellation and Jetstream. If the managed list check fails, Helix pauses writes to that list and retries the check after one minute, doubling on repeated failures up to the scan interval (one-hour maximum, one-minute minimum). Other lists keep syncing. A successful check after a pause triggers a new follower backfill and list-item scan. Helix recreates deleted lists at the same URI. Removing a target from configuration stops its updates without deleting the list or its saved binding.
+An existing list must belong to the owner, have the managed title and description or the legacy name `Followers of <current handle>`, and have moderation purpose. Helix saves a new binding after it verifies or creates the list. Conflicting saved bindings stop startup. A suspended or deactivated target can still receive verified follower updates from Constellation and Jetstream. If the managed list check fails, Helix pauses writes to that list and retries the check after one minute, doubling on repeated failures up to the scan interval (one-hour maximum, one-minute minimum). Other lists keep syncing. A successful check after a pause triggers a new follower backfill and list-item scan. Helix recreates deleted lists at the same URI. Removing a target from configuration stops its updates without deleting the list or its saved binding.
 
 ## Membership updates
 

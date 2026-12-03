@@ -94,7 +94,7 @@ func FuzzListEdits(f *testing.F) {
 }
 
 func FuzzAvatar(f *testing.F) {
-	f.Add([]byte{0, 1, 1, 0, 2})
+	f.Add([]byte{0, 4, 4, 1, 1, 0, 2})
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		var avatar any
 		var data []byte
@@ -103,7 +103,7 @@ func FuzzAvatar(f *testing.F) {
 		api := session(func(r *http.Request) (int, any) {
 			switch {
 			case strings.HasSuffix(r.URL.Path, "getRecord"):
-				return 200, object{"cid": "observed", "uri": listURI, "value": object{"$type": ListCollection, "purpose": moderationListPurpose, "name": "sample", "createdAt": "original", "description": "hand edited", "avatar": avatar}}
+				return 200, object{"cid": "observed", "uri": listURI, "value": object{"$type": ListCollection, "purpose": moderationListPurpose, "name": ListTitle(listURI), "createdAt": "original", "description": "hand edited", "avatar": avatar}}
 			case strings.HasSuffix(r.URL.Path, "uploadBlob"):
 				uploads++
 				b, err := io.ReadAll(r.Body)
@@ -132,13 +132,23 @@ func FuzzAvatar(f *testing.F) {
 		})
 		expected := 0
 		for _, v := range ops[:min(len(ops), 24)] {
-			value := int(v % 4)
+			value := int(v % 5)
 			data = []byte{byte(value)}
 			if prior != value {
 				expected++
 				prior = value
 			}
-			if err := api.UpdateListIcon(t.Context(), listURI, "sample", data); err != nil || uploads != expected || writes != expected {
+			var err error
+			if value == 4 {
+				data, err = Fern.render(listURI)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = api.UpdateBotanicalIcon(t.Context(), listURI, Fern)
+			} else {
+				err = api.UpdateListIcon(t.Context(), listURI, ListTitle(listURI), data)
+			}
+			if err != nil || uploads != expected || writes != expected {
 				t.Fatal(err, uploads, writes, expected)
 			}
 		}

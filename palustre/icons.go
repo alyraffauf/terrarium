@@ -403,6 +403,15 @@ func (api *Session) UpdateListIcon(ctx context.Context, listURI, name string, da
 	return api.updateListIcon(ctx, listURI, name, data, nil)
 }
 
+// UpdateBotanicalIcon replaces the list avatar when it differs from its generated icon.
+func (api *Session) UpdateBotanicalIcon(ctx context.Context, listURI string, kind BotanicalIcon) error {
+	data, err := kind.render(listURI)
+	if err != nil {
+		return err
+	}
+	return api.UpdateListIcon(ctx, listURI, ListTitle(listURI), data)
+}
+
 // EnsureBotanicalIcon fills an empty avatar and preserves an existing one.
 func (api *Session) EnsureBotanicalIcon(ctx context.Context, listURI string, kind BotanicalIcon) error {
 	return api.updateListIcon(ctx, listURI, ListTitle(listURI), nil, &kind)

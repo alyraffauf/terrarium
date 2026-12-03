@@ -10,8 +10,6 @@ import (
 
 	"github.com/alyraffauf/terrarium/helix/storage"
 	"github.com/alyraffauf/terrarium/palustre"
-	"github.com/bluesky-social/indigo/api/bsky"
-	"github.com/bluesky-social/indigo/xrpc"
 )
 
 const listCollection = palustre.ListCollection
@@ -25,7 +23,6 @@ type listTarget struct {
 	rescanInterval time.Duration
 	listURI        string
 	name           string
-	avatar         string
 	db             *store
 }
 
@@ -62,32 +59,12 @@ func (api *listTarget) ensureList(ctx context.Context) error {
 	if _, err := api.db.bindList(ctx, Target{Actor: api.actor, ListURI: api.listURI}, api.Client.Auth.Did); err != nil {
 		return err
 	}
-	api.avatar = ""
-	client := &xrpc.Client{Host: api.cfg.AppView, Client: api.HTTP}
-	profile, err := bsky.ActorGetProfile(ctx, client, api.actor)
-	if err == nil && profile != nil && profile.Did == api.actor && profile.Avatar != nil {
-		api.avatar = *profile.Avatar
-	}
 	api.suspended.Store(false)
 	return nil
 }
 
 func (api *listTarget) refreshListIcon(ctx context.Context) {
-	if api.avatar == "" {
-		if err := api.EnsureBotanicalIcon(ctx, api.listURI, palustre.Fern); err != nil {
-			slog.Warn("list icon", "error", err)
-		}
-		return
-	}
-	iconCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	icon, err := api.FetchIcon(iconCtx, api.avatar)
-	if err != nil {
-		err = api.EnsureBotanicalIcon(ctx, api.listURI, palustre.Fern)
-	} else {
-		err = api.UpdateListIcon(iconCtx, api.listURI, api.name, icon)
-	}
-	if err != nil {
+	if err := api.UpdateBotanicalIcon(ctx, api.listURI, palustre.Fern); err != nil {
 		slog.Warn("list icon refresh failed", "account", api.actor, "error", err)
 	}
 }
