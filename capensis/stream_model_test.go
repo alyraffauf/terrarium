@@ -19,6 +19,9 @@ func FuzzStreamRouting(f *testing.F) {
 		}
 		defer db.Close()
 		ctx := t.Context()
+		target := &listTarget{}
+		recent := map[string]bool{m.Subject: true}
+		target.inventory.Store(&recent)
 		var cursor, version int64
 		for i, b := range history[:min(len(history), 48)] {
 			kind := []string{"sync", "account", "identity", "commit", "commit", "commit", "commit", "broken"}[b%8]
@@ -39,9 +42,9 @@ func FuzzStreamRouting(f *testing.F) {
 			}
 			payload := []byte(fmt.Sprintf(`{"$type":"message","payload":{"$type":"network.bsky.jetstream.subscribeEvents#%s","did":%q,"seq":%d,"time":"2026-01-01T00:00:00Z","collection":%q,"operation":"create","rkey":"ok","record":{"$type":"app.bsky.graph.follow","subject":%q}}}`, kind, did, i+1, collection, subject))
 			save := b&32 != 0
-			collector := followers.Collector{Store: db, Endpoint: "wss://jet.example", SelectCandidate: selectCandidate}
+			collector := followers.Collector{Store: db, Endpoint: "wss://jet.example", SelectCandidate: db.targetEvents([]*listTarget{target})}
 			err = collector.IngestFrame(ctx, m.Owner, payload, save)
-			queued := kind == "sync" || kind == "account" || kind == "identity" || b%8 == 5
+			queued := did == m.Subject && (kind == "sync" || kind == "account" || kind == "identity" || b%8 == 5)
 			if err != nil {
 				t.Fatal(err)
 			}

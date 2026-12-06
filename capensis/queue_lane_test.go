@@ -23,11 +23,19 @@ func FuzzPendingLanePromotion(f *testing.F) {
 				err = db.queries.QueueScan(ctx, did)
 				local[did] = true
 			} else {
-				err = db.queries.EnqueueEvent(ctx, did)
+				_, err = db.conn.ExecContext(ctx, "INSERT OR IGNORE INTO pending(did,local_work) VALUES(?,0)", did)
 				local[did] = local[did]
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+		}
+		if _, err := db.queries.PruneNetworkJobs(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for d, keep := range local {
+			if !keep {
+				delete(local, d)
 			}
 		}
 		for lane := range int64(2) {

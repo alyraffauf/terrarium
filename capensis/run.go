@@ -74,7 +74,7 @@ func Run(ctx context.Context, cfg Config) (result error) {
 	collectorError := make(chan error, 1)
 	go func() {
 		defer workers.Done()
-		collector := followers.Collector{Store: db, WriteReplayBatch: db.ingestBatch, Endpoint: cfg.Jetstream, SelectCandidate: selectCandidate}
+		collector := followers.Collector{Store: db, WriteReplayBatch: db.ingestBatch, Endpoint: cfg.Jetstream, SelectCandidate: db.targetEvents(targets)}
 		if err := collector.Run(ctx); err != nil {
 			collectorError <- err
 			slog.Error("Jetstream collection failed", "error", err)
@@ -95,7 +95,6 @@ func Run(ctx context.Context, cfg Config) (result error) {
 	const readers = 4
 	pool := followers.NewReadPool[checkedAccount](ctx, readers, health)
 	defer pool.Close()
-	networkReads := make(map[string]bool)
 	owner := api.Client.Auth.Did
 	nextFollows := time.Time{}
 	writerCtx, done := health.Worker(ctx)
@@ -136,32 +135,15 @@ func Run(ctx context.Context, cfg Config) (result error) {
 		}
 
 		if pool.Free() > 0 {
-			// Keep one network read in flight and prefer watched-PDS work
-			// for the remaining slots. Either lane can borrow idle capacity.
-			lanes := []int64{1, 0}
-			if len(networkReads) == 0 {
-				lanes = []int64{0, 1, 0}
+			rows, err := db.queries.ReadyJobs(writerCtx, storage.ReadyJobsParams{LocalWork: 1, MaxJobs: readers})
+			if err != nil {
+				return err
 			}
-			for pass, lane := range lanes {
-				if pool.Free() == 0 {
-					break
-				}
-				rows, err := db.queries.ReadyJobs(writerCtx, storage.ReadyJobsParams{LocalWork: lane, MaxJobs: readers})
-				if err != nil {
-					return err
-				}
-				for _, row := range rows {
-					work := job{DID: row.Did, Generation: row.Generation, Attempts: int(row.Attempts)}
-					started := pool.Start(work.DID, func(readCtx context.Context) checkedAccount {
-						return checkAccount(readCtx, targets, owner, work, db)
-					})
-					if started && lane == 0 {
-						networkReads[work.DID] = true
-						if pass == 0 {
-							break
-						}
-					}
-				}
+			for _, row := range rows {
+				work := job{DID: row.Did, Generation: row.Generation, Attempts: int(row.Attempts)}
+				pool.Start(work.DID, func(readCtx context.Context) checkedAccount {
+					return checkAccount(readCtx, targets, owner, work, db)
+				})
 			}
 		}
 		checked, ok := pool.Next(writerCtx, time.Second)
@@ -169,7 +151,6 @@ func Run(ctx context.Context, cfg Config) (result error) {
 			continue
 		}
 		work := checked.work
-		delete(networkReads, work.DID)
 		if err := checked.apply(writerCtx, db); err != nil {
 			if errors.Is(err, followers.ErrSnapshotSuperseded) {
 				continue
@@ -194,6 +175,29 @@ func rescanLoop(ctx context.Context, targets []*listTarget, db *store, rescan <-
 	failures := make([]time.Duration, len(next))
 	for ctx.Err() == nil {
 		scanDue(ctx, targets, db, next, failures, time.Now())
+		allScanned := true
+		for _, target := range targets {
+			if target.inventory.Load() == nil {
+				allScanned = false
+			}
+		}
+		if allScanned {
+			for ctx.Err() == nil {
+				n, err := db.queries.PruneNetworkJobs(ctx)
+				if err != nil {
+					slog.Warn("pruning old network jobs", "error", err)
+					break
+				}
+				if n == 0 {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+		}
 		deadline := next[0]
 		for _, t := range next {
 			if t.Before(deadline) {
@@ -221,6 +225,7 @@ func (api *listTarget) backfill(ctx context.Context, db *store) error {
 	if err != nil {
 		return err
 	}
+	accounts := map[string]bool{}
 	seen := map[string]bool{}
 	cursor := ""
 	for {
@@ -236,18 +241,26 @@ func (api *listTarget) backfill(ctx context.Context, db *store) error {
 		if page.Repos == nil {
 			return fmt.Errorf("PDS response has no repos array")
 		}
-		for _, repo := range page.Repos {
-			if repo == nil {
-				return fmt.Errorf("PDS response includes a null repository")
+		err = db.transaction(ctx, func(q *storage.Queries) error {
+			for _, repo := range page.Repos {
+				if repo == nil {
+					return fmt.Errorf("PDS response includes a null repository")
+				}
+				if _, err := syntax.ParseDID(repo.Did); err != nil {
+					return err
+				}
+				accounts[repo.Did] = true
+				if err := q.QueueScan(ctx, repo.Did); err != nil {
+					return err
+				}
 			}
-			if _, err := syntax.ParseDID(repo.Did); err != nil {
-				return err
-			}
-			if err := db.queueScan(ctx, repo.Did); err != nil {
-				return err
-			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		if page.Cursor == nil || *page.Cursor == "" {
+			api.inventory.Store(&accounts)
 			return nil
 		}
 		if seen[*page.Cursor] {

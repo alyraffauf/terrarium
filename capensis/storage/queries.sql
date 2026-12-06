@@ -27,7 +27,7 @@ INSERT INTO targets(pds,list_uri) VALUES(?,?) ON CONFLICT(pds) DO NOTHING;
 -- name: GetListTarget :one
 SELECT pds FROM targets WHERE list_uri=?;
 -- name: EnqueueEvent :exec
-INSERT INTO pending(did,ready,local_work) SELECT sqlc.arg(did),0,EXISTS(SELECT 1 FROM list_members WHERE did=sqlc.arg(did)) WHERE true ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work);
+INSERT INTO pending(did,ready,local_work) VALUES(sqlc.arg(did),0,1) ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work);
 -- name: QueueScan :exec
 INSERT INTO pending(did,ready,local_work) VALUES(?,unixepoch(),1) ON CONFLICT(did) DO UPDATE SET generation=generation+1,local_work=1;
 -- name: QueueMembers :exec
@@ -73,3 +73,9 @@ SELECT EXISTS(
  AND follow_applied=follow_version
  AND EXISTS(SELECT 1 FROM follows WHERE follows.did=pending.did)=CAST(sqlc.arg(followed) AS INTEGER)
 );
+
+-- name: IsLocalAccount :one
+SELECT EXISTS(SELECT 1 FROM list_members WHERE list_members.did=sqlc.arg(did) UNION ALL SELECT 1 FROM pending WHERE pending.did=sqlc.arg(did) AND local_work=1);
+
+-- name: PruneNetworkJobs :execrows
+DELETE FROM pending WHERE did IN (SELECT pending.did FROM pending WHERE pending.local_work=0 LIMIT 2000);

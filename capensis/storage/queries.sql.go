@@ -69,7 +69,7 @@ func (q *Queries) DirtyFollows(ctx context.Context) error {
 }
 
 const enqueueEvent = `-- name: EnqueueEvent :exec
-INSERT INTO pending(did,ready,local_work) SELECT ?1,0,EXISTS(SELECT 1 FROM list_members WHERE did=?1) WHERE true ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work)
+INSERT INTO pending(did,ready,local_work) VALUES(?1,0,1) ON CONFLICT(did) DO UPDATE SET generation=generation+1,ready=0,attempts=0,local_work=MAX(local_work,excluded.local_work)
 `
 
 func (q *Queries) EnqueueEvent(ctx context.Context, did string) error {
@@ -178,6 +178,17 @@ func (q *Queries) IsFollowed(ctx context.Context, did string) (bool, error) {
 	return exists, err
 }
 
+const isLocalAccount = `-- name: IsLocalAccount :one
+SELECT EXISTS(SELECT 1 FROM list_members WHERE list_members.did=?1 UNION ALL SELECT 1 FROM pending WHERE pending.did=?1 AND local_work=1)
+`
+
+func (q *Queries) IsLocalAccount(ctx context.Context, did string) (bool, error) {
+	row := q.db.QueryRowContext(ctx, isLocalAccount, did)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const jobStillCurrent = `-- name: JobStillCurrent :one
 SELECT EXISTS(
  SELECT 1 FROM pending JOIN sync_state ON sync_state.id=1
@@ -258,6 +269,18 @@ func (q *Queries) PendingCount(ctx context.Context) (int64, error) {
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const pruneNetworkJobs = `-- name: PruneNetworkJobs :execrows
+DELETE FROM pending WHERE did IN (SELECT pending.did FROM pending WHERE pending.local_work=0 LIMIT 2000)
+`
+
+func (q *Queries) PruneNetworkJobs(ctx context.Context) (int64, error) {
+	result, err := q.db.ExecContext(ctx, pruneNetworkJobs)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const queueFollowChanges = `-- name: QueueFollowChanges :exec

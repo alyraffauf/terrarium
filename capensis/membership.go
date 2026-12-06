@@ -22,6 +22,7 @@ type listTarget struct {
 	rescanInterval time.Duration
 	target         *xrpc.Client
 	listURI        string
+	inventory      atomic.Pointer[map[string]bool]
 	paused         atomic.Bool
 }
 
