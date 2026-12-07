@@ -87,13 +87,19 @@ func (a *service) signalBackfill() {
 	}
 }
 
+const (
+	streamBatchMaxEvents   = 256
+	streamBatchFlushWindow = 500 * time.Millisecond
+	streamTargetFlushDelay = 100 * time.Millisecond
+)
+
 func (a *service) listen(ctx context.Context) {
 	var delay time.Duration
 	for ctx.Err() == nil {
 		started := time.Now()
 		seq, err := a.resumeStream(ctx)
 		if err == nil {
-			err = palustre.Stream(ctx, a.stream, seq, func(raw []byte) error { return a.ingest(ctx, raw) })
+			err = a.streamBatched(ctx, seq)
 		}
 		if ctx.Err() != nil {
 			return
@@ -112,6 +118,42 @@ func (a *service) listen(ctx context.Context) {
 	}
 }
 
+func (a *service) streamBatched(ctx context.Context, seq int64) error {
+	batch := make([]palustre.Event, 0, streamBatchMaxEvents)
+	lastFlush := time.Now()
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := a.ingestBatch(ctx, batch)
+		batch = batch[:0]
+		lastFlush = time.Now()
+		return err
+	}
+	err := palustre.Stream(ctx, a.stream, seq, func(raw []byte) error {
+		event, classifyErr := palustre.ClassifyFrame(raw)
+		if classifyErr != nil {
+			return classifyErr
+		}
+		if event.Kind == "info" && !event.Recover {
+			return nil
+		}
+		batch = append(batch, event)
+		immediate := event.Recover || event.Kind == "sync" || event.Payload.Did == a.owner
+		watchedTarget := event.Kind == "commit" && event.Payload.Collection == followCollection && a.targets[event.FollowSubject]
+		if immediate || len(batch) >= streamBatchMaxEvents ||
+			(watchedTarget && time.Since(lastFlush) >= streamTargetFlushDelay) ||
+			time.Since(lastFlush) >= streamBatchFlushWindow {
+			return flush()
+		}
+		return nil
+	})
+	if flushErr := flush(); flushErr != nil && err == nil {
+		return flushErr
+	}
+	return err
+}
+
 func (a *service) ingest(ctx context.Context, raw []byte) error {
 	event, err := palustre.ClassifyFrame(raw)
 	if err != nil {
@@ -120,54 +162,80 @@ func (a *service) ingest(ctx context.Context, raw []byte) error {
 	if event.Kind == "info" && !event.Recover {
 		return nil
 	}
-	p := event.Payload
+	return a.ingestBatch(ctx, []palustre.Event{event})
+}
+
+func (a *service) ingestBatch(ctx context.Context, events []palustre.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
 	recoveryScheduled := false
-	err = a.transaction(ctx, func(tx *sql.Tx) error {
-		var previous int64
-		if err := tx.QueryRow("SELECT coalesce((SELECT seq FROM cursor WHERE endpoint=?),0)", a.stream).Scan(&previous); err != nil {
+	err := a.transaction(ctx, func(tx *sql.Tx) error {
+		var initialSeq int64
+		if err := tx.QueryRow("SELECT coalesce((SELECT seq FROM cursor WHERE endpoint=?),0)", a.stream).Scan(&initialSeq); err != nil {
 			return err
 		}
-		if p.Seq <= previous {
-			return nil
-		}
+		maxSeq := initialSeq
+		var maxTimeUS int64
+		hasTime := false
 
-		switch {
-		case event.Recover:
-			if err := a.scheduleStreamRecovery(tx); err != nil {
-				return err
+		for _, event := range events {
+			if event.Kind == "info" && !event.Recover {
+				continue
 			}
-			recoveryScheduled = true
-		case event.MalformedFollow:
-			if err := a.recoverFollowEvent(tx, event); err != nil {
-				return err
+			p := event.Payload
+			if p.Seq <= maxSeq {
+				continue
 			}
-		case event.Kind == "commit" && p.Collection == followCollection:
-			if err := a.applyFollowEvent(tx, event); err != nil {
-				return err
-			}
-		case event.Kind == "sync":
-			if _, err := tx.Exec(dirty, p.Did); err != nil {
-				return err
-			}
-		case event.Kind == "account" || event.Kind == "identity":
-			known, err := a.knownActor(tx, p.Did)
-			if err != nil {
-				return err
-			}
-			if known {
+			switch {
+			case event.Recover:
+				if err := a.scheduleStreamRecovery(tx); err != nil {
+					return err
+				}
+				recoveryScheduled = true
+			case event.MalformedFollow:
+				if err := a.recoverFollowEvent(tx, event); err != nil {
+					return err
+				}
+			case event.Kind == "commit" && p.Collection == followCollection:
+				if err := a.applyFollowEvent(tx, event); err != nil {
+					return err
+				}
+			case event.Kind == "sync":
 				if _, err := tx.Exec(dirty, p.Did); err != nil {
 					return err
 				}
+			case event.Kind == "account" || event.Kind == "identity":
+				known, err := a.knownActor(tx, p.Did)
+				if err != nil {
+					return err
+				}
+				if known {
+					if _, err := tx.Exec(dirty, p.Did); err != nil {
+						return err
+					}
+				}
 			}
+			if !event.Recover {
+				ts := event.Witnessed.UnixMicro()
+				if !hasTime || ts > maxTimeUS {
+					maxTimeUS = ts
+					hasTime = true
+				}
+			}
+			maxSeq = p.Seq
 		}
-		if !event.Recover {
+		if maxSeq == initialSeq {
+			return nil
+		}
+		if hasTime {
 			if _, err := tx.Exec(`INSERT INTO stream_progress(id,endpoint,cursor_us) VALUES(1,?,?)
 ON CONFLICT(id) DO UPDATE SET cursor_us=CASE WHEN ?=0 THEN excluded.cursor_us ELSE max(cursor_us,excluded.cursor_us) END`,
-				a.stream, event.Witnessed.UnixMicro(), previous); err != nil {
+				a.stream, maxTimeUS, initialSeq); err != nil {
 				return err
 			}
 		}
-		_, err := tx.Exec("INSERT OR REPLACE INTO cursor VALUES(?,?)", a.stream, p.Seq)
+		_, err := tx.Exec("INSERT OR REPLACE INTO cursor VALUES(?,?)", a.stream, maxSeq)
 		return err
 	})
 	if err == nil && recoveryScheduled {

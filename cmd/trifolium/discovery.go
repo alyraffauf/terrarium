@@ -160,6 +160,9 @@ const dirty = `INSERT INTO scans(did) VALUES(?) ON CONFLICT(did) DO UPDATE SET v
 
 func (a *service) backfill(ctx context.Context) {
 	for ctx.Err() == nil {
+		if !a.pacer.YieldBackfill(ctx) {
+			return
+		}
 		delay, err := a.backfillStep(ctx)
 		if err != nil {
 			if ctx.Err() != nil {

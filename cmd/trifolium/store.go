@@ -5,14 +5,30 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
+
+	"github.com/alyraffauf/terrarium/palustre"
 )
 
-type store struct{ *sql.DB }
+type store struct {
+	*sql.DB
+	pacer        *palustre.WritePacer
+	writeTxCount *atomic.Uint64
+}
 
 func (s store) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
 	start := time.Now()
-	defer func() { txSeconds.Observe(time.Since(start).Seconds()) }()
+	defer func() {
+		elapsed := time.Since(start)
+		txSeconds.Observe(elapsed.Seconds())
+		if s.pacer != nil {
+			s.pacer.Observe(elapsed)
+		}
+	}()
+	if s.writeTxCount != nil {
+		s.writeTxCount.Add(1)
+	}
 	tx, err := s.BeginTx(ctx, nil)
 	if err != nil {
 		return err

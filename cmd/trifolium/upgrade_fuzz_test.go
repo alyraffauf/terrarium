@@ -40,7 +40,7 @@ PRAGMA user_version=1;`)
 			requireOK(t, err)
 			expected[id+"/"+did] = key
 		}
-		a := &service{store: store{legacy}, owner: owner}
+		a := &service{store: store{DB: legacy}, owner: owner}
 		requireOK(t, storage.Migrate(t.Context(), a.DB))
 		configure(t, a)
 		got := pairs(t, a, "SELECT cluster||'/'||did,rkey FROM items")
@@ -71,7 +71,7 @@ func TestGooseAdoptsVersionTwo(t *testing.T) {
 CREATE TABLE items(cluster TEXT NOT NULL,did TEXT NOT NULL,rkey TEXT NOT NULL,PRIMARY KEY(cluster,rkey));
 INSERT INTO items VALUES ('garden','did:example:actor','first'),('garden','did:example:actor','second');`)
 	requireOK(t, err)
-	s := store{db}
+	s := store{DB: db}
 	for range 2 {
 		requireOK(t, storage.Migrate(t.Context(), s.DB))
 		keys, err := s.MemberKeys(t.Context(), "garden", "did:example:actor")

@@ -193,7 +193,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	owner := api.Client.Auth.Did
-	a := service{pageBurst: *burst, constellation: index, wakeBackfill: make(chan struct{}, 1), store: store{db}, api: api, owner: owner, stream: stream, targets: map[string]bool{}, interval: *interval, http: client}
+	a := service{pageBurst: *burst, constellation: index, wakeBackfill: make(chan struct{}, 1), store: store{DB: db, pacer: &palustre.WritePacer{}}, api: api, owner: owner, stream: stream, targets: map[string]bool{}, interval: *interval, http: client}
 	lists, err := a.setupClusters(ctx, configs, *threshold)
 	if err != nil {
 		return err
