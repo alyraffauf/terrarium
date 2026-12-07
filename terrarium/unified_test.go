@@ -222,7 +222,7 @@ func (n *fakeNetwork) handle(w http.ResponseWriter, r *http.Request) {
 			if repo != n.ownerDID {
 				n.listRecCalls.Add(1)
 			}
-			var records []map[string]any
+			records := []map[string]any{}
 			for rkey, subj := range n.follows[repo] {
 				records = append(records, map[string]any{
 					"uri": fmt.Sprintf("at://%s/%s/%s", repo, col, rkey),
@@ -238,7 +238,7 @@ func (n *fakeNetwork) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if repo == n.ownerDID && col == palustre.ItemCollection {
-			var records []map[string]any
+			records := []map[string]any{}
 			for listURI, items := range n.listItems {
 				for rkey, subj := range items {
 					records = append(records, map[string]any{
