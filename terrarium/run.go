@@ -139,9 +139,14 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := storage.Migrate(ctx, db); err != nil {
 		return err
 	}
+	readDB, err := palustre.OpenSQLiteReadOnly(ctx, cfg.Database, 4)
+	if err != nil {
+		return err
+	}
+	defer readDB.Close()
 
 	pacer := &palustre.WritePacer{}
-	stopMetrics, err := api.StartMetricsWithCollectors(cfg.MetricsAddress, nil, verificationCollectors(), queueAges(db, pacer)...)
+	stopMetrics, err := api.StartMetricsWithCollectors(cfg.MetricsAddress, nil, verificationCollectors(), queueAges(readDB, pacer)...)
 	if err != nil {
 		return err
 	}
@@ -153,7 +158,7 @@ func Run(ctx context.Context, cfg Config) error {
 	owner := api.Client.Auth.Did
 
 	svc := &Service{
-		store:             store{DB: db, pacer: pacer},
+		store:             store{DB: db, readDB: readDB, pacer: pacer},
 		api:               api,
 		owner:             owner,
 		stream:            cfg.Jetstream,

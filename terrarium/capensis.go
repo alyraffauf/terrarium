@@ -113,7 +113,7 @@ func (a *Service) signalPDSScan() {
 }
 
 func (a *Service) loadPDSRoster(ctx context.Context, pds string) (map[string]pdsRosterEntry, error) {
-	rows, err := a.QueryContext(ctx, "SELECT did,active,status,audit_due FROM pds_roster WHERE pds=?", pds)
+	rows, err := a.reader().QueryContext(ctx, "SELECT did,active,status,audit_due FROM pds_roster WHERE pds=?", pds)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +132,7 @@ func (a *Service) loadPDSRoster(ctx context.Context, pds string) (map[string]pds
 }
 
 func (a *Service) loadPDSMembers(ctx context.Context, pds string) ([]string, error) {
-	rows, err := a.QueryContext(ctx, "SELECT did FROM pds_members WHERE pds=?", pds)
+	rows, err := a.reader().QueryContext(ctx, "SELECT did FROM pds_members WHERE pds=?", pds)
 	if err != nil {
 		return nil, err
 	}
@@ -291,15 +291,18 @@ func (a *Service) scanPDSesLoop(ctx context.Context, pdses []string) {
 		} else {
 			retryDelay = 0
 		}
+		resume := palustre.HealthWait(ctx)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			resume()
 			return
 		case <-timer.C:
 		case <-a.wakePDSScan:
 			timer.Stop()
 		}
+		resume()
 	}
 }
 

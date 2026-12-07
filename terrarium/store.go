@@ -14,8 +14,16 @@ import (
 
 type store struct {
 	*sql.DB
+	readDB       *sql.DB
 	pacer        *palustre.WritePacer
 	writeTxCount *atomic.Uint64
+}
+
+func (s store) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.DB
 }
 
 func (s store) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -156,13 +164,13 @@ func (s store) ForgetMember(ctx context.Context, listID, key string) error {
 // while an owner scan is pending so callers like Cordata can fall back safely.
 func (s store) ownerFollowSnapshot(ctx context.Context, owner string) (follows map[string]bool, ok bool, err error) {
 	var ownerScanning bool
-	if err := s.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scans WHERE did=?)", owner).Scan(&ownerScanning); err != nil {
+	if err := s.reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scans WHERE did=?)", owner).Scan(&ownerScanning); err != nil {
 		return nil, false, err
 	}
 	if ownerScanning {
 		return nil, false, nil
 	}
-	rows, err := s.QueryContext(ctx, "SELECT DISTINCT target FROM edges WHERE actor=?", owner)
+	rows, err := s.reader().QueryContext(ctx, "SELECT DISTINCT target FROM edges WHERE actor=?", owner)
 	if err != nil {
 		return nil, false, err
 	}

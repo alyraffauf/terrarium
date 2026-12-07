@@ -3,6 +3,8 @@ package palustre
 import (
 	"context"
 	"database/sql"
+	"net/url"
+	"path/filepath"
 
 	_ "modernc.org/sqlite"
 )
@@ -25,6 +27,39 @@ PRAGMA cache_size=-16000;
 PRAGMA wal_autocheckpoint=2000;
 `
 	if _, err := db.ExecContext(ctx, pragmas); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// OpenSQLiteReadOnly opens a concurrent read-only pool against a WAL-mode
+// SQLite database so read queries never contend with the single writer.
+func OpenSQLiteReadOnly(ctx context.Context, path string, maxConns int) (*sql.DB, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{
+		"mode": {"ro"},
+		"_pragma": {
+			"busy_timeout(5000)",
+			"query_only(1)",
+			"temp_store(2)",
+			"cache_size(-16000)",
+		},
+	}
+	dsn := url.URL{Scheme: "file", Path: absolute, RawQuery: query.Encode()}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	if maxConns < 1 {
+		maxConns = 1
+	}
+	db.SetMaxOpenConns(maxConns)
+	db.SetMaxIdleConns(maxConns)
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}

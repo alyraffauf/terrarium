@@ -1,10 +1,12 @@
 package terrarium
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alyraffauf/terrarium/palustre"
@@ -33,6 +36,7 @@ type fakeNetwork struct {
 	listItems    map[string]map[string]string            // listURI -> rkey -> subject
 	pdsRepos     map[string][]fakePDSRepo                // pds -> repos
 	actorPDS     map[string]string                       // did -> pds (defaults to srv.URL)
+	unresolvable map[string]bool                         // dids whose Slingshot lookup fails
 	failList     string                                  // optional listURI whose createRecord fails
 	failPDSPage  bool                                    // fail page 2 of listRepos
 	getRecCalls  atomic.Int64                            // actor getRecord count (excluding owner list checks)
@@ -52,12 +56,13 @@ type fakePDSRepo struct {
 func newFakeNetwork(t *testing.T, ownerDID string) *fakeNetwork {
 	t.Helper()
 	net := &fakeNetwork{
-		ownerDID:  ownerDID,
-		follows:   map[string]map[string]string{},
-		lists:     map[string]fakeListRecord{},
-		listItems: map[string]map[string]string{},
-		pdsRepos:  map[string][]fakePDSRepo{},
-		actorPDS:  map[string]string{},
+		ownerDID:     ownerDID,
+		follows:      map[string]map[string]string{},
+		lists:        map[string]fakeListRecord{},
+		listItems:    map[string]map[string]string{},
+		pdsRepos:     map[string][]fakePDSRepo{},
+		actorPDS:     map[string]string{},
+		unresolvable: map[string]bool{},
 	}
 	net.srv = httptest.NewServer(http.HandlerFunc(net.handle))
 	t.Cleanup(net.srv.Close)
@@ -102,11 +107,16 @@ func (n *fakeNetwork) handle(w http.ResponseWriter, r *http.Request) {
 	case "/xrpc/blue.microcosm.identity.resolveMiniDoc":
 		id := r.URL.Query().Get("identifier")
 		n.mu.Lock()
+		unresolvable := n.unresolvable[id]
 		pds := n.actorPDS[id]
 		if pds == "" {
 			pds = n.srv.URL
 		}
 		n.mu.Unlock()
+		if unresolvable {
+			http.Error(w, `{"error":"ActorNotFound","message":"Actor not found"}`, http.StatusBadRequest)
+			return
+		}
 		handle := strings.TrimPrefix(id, "did:example:") + ".example"
 		fmt.Fprintf(w, `{"did":%q,"handle":%q,"pds":%q}`, id, handle, pds)
 	case "/xrpc/com.atproto.sync.getRepoStatus":
@@ -350,6 +360,11 @@ func openTestService(t *testing.T, net *fakeNetwork, dbPath string, cfg Config) 
 	if err := storage.Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
+	readDB, err := palustre.OpenSQLiteReadOnly(ctx, dbPath, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { readDB.Close() })
 	api := &palustre.Session{
 		HTTP: net.srv.Client(),
 		Config: palustre.Config{
@@ -366,7 +381,7 @@ func openTestService(t *testing.T, net *fakeNetwork, dbPath string, cfg Config) 
 	}
 	writeTx := &atomic.Uint64{}
 	svc := &Service{
-		store:             store{DB: db, pacer: &palustre.WritePacer{}, writeTxCount: writeTx},
+		store:             store{DB: db, readDB: readDB, pacer: &palustre.WritePacer{}, writeTxCount: writeTx},
 		api:               api,
 		owner:             net.ownerDID,
 		stream:            "wss://jetstream.example/subscribe",
@@ -747,5 +762,236 @@ func TestColdStartAuditWaitProtectsExistingMembers(t *testing.T) {
 	}
 	if got := net.membersOf(helURI); !slices.Equal(got, []string{alice}) {
 		t.Fatalf("Helix list = %v, want [%s]", got, alice)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestScanPDSesLoopRemainsLiveWhileSleeping(t *testing.T) {
+	health, err := palustre.StartHealth("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer health.Close()
+	health.Ready()
+
+	dbPath := filepath.Join(t.TempDir(), "pds.sqlite")
+	db, err := palustre.OpenSQLite(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := storage.Migrate(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	readDB, err := palustre.OpenSQLiteReadOnly(t.Context(), dbPath, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readDB.Close()
+
+	var scans atomic.Int32
+	svc := &Service{
+		store: store{DB: db, readDB: readDB, pacer: &palustre.WritePacer{}},
+		http: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				scans.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"repos":[]}`)),
+				}, nil
+			}),
+		},
+		wakePDSScan:       make(chan struct{}, 1),
+		pdsRescanInterval: time.Hour,
+		pdsAuditInterval:  24 * time.Hour,
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		svc.wakePDSScan = make(chan struct{}, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			workerCtx, done := health.Worker(ctx)
+			defer done()
+			svc.scanPDSesLoop(workerCtx, []string{"https://pds.example"})
+		}()
+
+		synctest.Wait()
+		if scans.Load() != 1 {
+			t.Fatalf("expected 1 initial PDS scan, got %d", scans.Load())
+		}
+
+		// Sleep past the 5-minute workerGrace while scanPDSesLoop waits for the next hourly scan.
+		time.Sleep(15 * time.Minute)
+		rec := httptest.NewRecorder()
+		health.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/livez while scanPDSesLoop sleeps = %d (%q), want 200", rec.Code, strings.TrimSpace(rec.Body.String()))
+		}
+
+		cancel()
+		synctest.Wait()
+		<-doneCh
+	})
+}
+
+func TestCapensisAndUnresolvableHelixListAdoption(t *testing.T) {
+	const (
+		owner = "did:example:owner"
+		gone  = "did:plc:2e5clfdjvfnnb6v4wookvubb"
+	)
+	net := newFakeNetwork(t, owner)
+	net.unresolvable[gone] = true
+
+	// Existing Capensis list created by standalone Capensis ("Users on <hostname>").
+	capURI := CapensisListURI(owner, net.srv.URL)
+	net.lists[capURI] = fakeListRecord{
+		Name:        palustre.ListTitle(capURI),
+		Description: capensisDescription(net.srv.URL),
+	}
+
+	// Existing Helix list whose watched DID no longer resolves on Slingshot.
+	helURI := HelixListURI(owner, gone)
+	net.lists[helURI] = fakeListRecord{
+		Name:        palustre.ListTitle(helURI),
+		Description: "Followers of @zooey.northsky.social",
+	}
+
+	// Unrelated user list at an explicit URI must still be rejected.
+	unrelatedURI := "at://" + owner + "/" + palustre.ListCollection + "/unrelated123"
+	net.lists[unrelatedURI] = fakeListRecord{
+		Name:        palustre.ListTitle(unrelatedURI),
+		Description: "Personal curated notes",
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "adopt.sqlite")
+	cfg := Config{
+		PDSes: []CapensisTarget{{PDS: net.srv.URL}},
+		Helix: []HelixTarget{{Actor: gone}},
+	}
+	svc, lists := openTestService(t, net, dbPath, cfg)
+
+	for _, l := range lists {
+		if err := l.ensureMetadata(t.Context()); err != nil {
+			t.Fatalf("ensureMetadata(%s): %v", l.id, err)
+		}
+		if !l.listValidated {
+			t.Fatalf("list %s was not validated", l.id)
+		}
+	}
+
+	// Verify an unrelated list with matching generated title but non-Helix description is still rejected.
+	unrelated := &managedList{
+		svc:         svc,
+		id:          "helix:did:plc:other",
+		kind:        kindHelix,
+		listURI:     unrelatedURI,
+		targetActor: "did:plc:other",
+	}
+	net.unresolvable["did:plc:other"] = true
+	if err := unrelated.ensureMetadata(t.Context()); !errors.Is(err, palustre.ErrUnrelatedList) {
+		t.Fatalf("unrelated list error = %v, want ErrUnrelatedList", err)
+	}
+}
+
+func TestSplitPublishQueriesEdgeCases(t *testing.T) {
+	const (
+		owner = "did:example:owner"
+		tA    = "did:example:targeta"
+		tB    = "did:example:targetb"
+		alice = "did:example:alice"
+		bob   = "did:example:bob"
+		carol = "did:example:carol"
+	)
+	net := newFakeNetwork(t, owner)
+	dbPath := filepath.Join(t.TempDir(), "queries.sqlite")
+	cfg := Config{
+		Clusters: map[string]ClusterConfig{
+			"default": {Threshold: 2, Accounts: []string{tA, tB}},
+		},
+		Helix: []HelixTarget{{Actor: tA}},
+		PDSes: []CapensisTarget{{PDS: net.srv.URL}},
+	}
+	svc, lists := openTestService(t, net, dbPath, cfg)
+
+	var trifList, helList, capList *managedList
+	for _, l := range lists {
+		switch l.kind {
+		case kindTrifolium:
+			trifList = l
+		case kindHelix:
+			helList = l
+		case kindCapensis:
+			capList = l
+		}
+	}
+
+	// Seed state directly:
+	// - alice follows tA & tB (eligible for trifolium + helix)
+	// - bob is published on trifolium & capensis, not eligible anywhere, but guarded by audit_wait + active scan/pds_check
+	// - carol is published on capensis & helix, NOT eligible, NOT in audit_wait -> must be selected for removal
+	// - owner scan is pending -> additions must be blocked, removals must still proceed!
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{"INSERT INTO edges VALUES(?, 'r1', ?), (?, 'r2', ?)", []any{alice, tA, alice, tB}},
+		{"INSERT INTO pds_members VALUES(?, ?)", []any{net.srv.URL, alice}},
+		{"INSERT INTO published VALUES(?, ?), (?, ?), (?, ?), (?, ?)", []any{trifList.id, bob, capList.id, bob, capList.id, carol, helList.id, carol}},
+		{"INSERT INTO audit_wait VALUES(?, ?), (?, ?)", []any{trifList.id, bob, capList.id, bob}},
+		{"INSERT INTO scans(did) VALUES(?), (?)", []any{owner, bob}},
+		{"INSERT INTO pds_checks(did) VALUES(?)", []any{bob}},
+	} {
+		if _, err := svc.ExecContext(t.Context(), stmt.query, stmt.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Removals: carol must be due on capList and helList; bob must be blocked by audit_wait on trifList and capList.
+	if did, err := capList.nextDueChange(t.Context(), false); err != nil || did != carol {
+		t.Fatalf("capList remove = (%q, %v), want (%q, nil)", did, err, carol)
+	}
+	if did, err := helList.nextDueChange(t.Context(), false); err != nil || did != carol {
+		t.Fatalf("helList remove = (%q, %v), want (%q, nil)", did, err, carol)
+	}
+	if did, err := trifList.nextDueChange(t.Context(), false); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("trifList remove while bob in audit_wait = (%q, %v), want ErrNoRows", did, err)
+	}
+
+	// Additions must be blocked while owner scan is pending.
+	for _, l := range []*managedList{trifList, helList, capList} {
+		if did, err := l.nextDueChange(t.Context(), true); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("%s add while owner scanning = (%q, %v), want ErrNoRows", l.id, did, err)
+		}
+	}
+
+	// Clear owner scan: additions must now select eligible accounts (targets first for trifolium, alice for helix & capensis).
+	if _, err := svc.ExecContext(t.Context(), "DELETE FROM scans WHERE did=?", owner); err != nil {
+		t.Fatal(err)
+	}
+	if did, err := trifList.nextDueChange(t.Context(), true); err != nil || did != tA {
+		t.Fatalf("trifList add = (%q, %v), want target %q first", did, err, tA)
+	}
+	if did, err := helList.nextDueChange(t.Context(), true); err != nil || did != alice {
+		t.Fatalf("helList add = (%q, %v), want (%q, nil)", did, err, alice)
+	}
+	if did, err := capList.nextDueChange(t.Context(), true); err != nil || did != alice {
+		t.Fatalf("capList add = (%q, %v), want (%q, nil)", did, err, alice)
+	}
+
+	// Owner following alice must make alice ineligible on all lists (no addition due).
+	if _, err := svc.ExecContext(t.Context(), "INSERT INTO edges VALUES(?, 'of1', ?)", owner, alice); err != nil {
+		t.Fatal(err)
+	}
+	if did, err := helList.nextDueChange(t.Context(), true); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("helList add for owner-followed alice = (%q, %v), want ErrNoRows", did, err)
+	}
+	if did, err := capList.nextDueChange(t.Context(), true); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("capList add for owner-followed alice = (%q, %v), want ErrNoRows", did, err)
 	}
 }

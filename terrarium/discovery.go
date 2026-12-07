@@ -157,6 +157,7 @@ func (a *Service) backfill(ctx context.Context) {
 		if delay <= 0 {
 			continue
 		}
+		resume := palustre.HealthWait(ctx)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -164,6 +165,7 @@ func (a *Service) backfill(ctx context.Context) {
 		case <-a.wakeBackfill:
 		}
 		timer.Stop()
+		resume()
 	}
 }
 

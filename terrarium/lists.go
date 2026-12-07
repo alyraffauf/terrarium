@@ -117,7 +117,29 @@ func isClusterDescription(line string) bool {
 
 func helixDescription(name string) string { return "Followers of " + name }
 
+func isHelixDescription(line string) bool {
+	rest, ok := strings.CutPrefix(line, "Followers of ")
+	if !ok || rest == "" {
+		return false
+	}
+	if _, err := syntax.ParseDID(rest); err == nil {
+		return true
+	}
+	if _, err := syntax.ParseHandle(strings.TrimPrefix(rest, "@")); err == nil {
+		return true
+	}
+	// Legacy 64-byte truncated names from older Helix versions.
+	return len(line) == 64 && strings.HasSuffix(line, "...")
+}
+
 func capensisDescription(pds string) string {
+	if parsed, err := url.Parse(pds); err == nil && parsed.Hostname() != "" {
+		return "Users on " + parsed.Hostname()
+	}
+	return "Users on " + pds
+}
+
+func capensisPreviousDescription(pds string) string {
 	if parsed, err := url.Parse(pds); err == nil && parsed.Host != "" {
 		return "Accounts hosted on " + parsed.Host
 	}
@@ -380,7 +402,7 @@ func (l *managedList) ensureTrifoliumMetadata(ctx context.Context, interval time
 }
 
 func (l *managedList) desiredClusterDescription(ctx context.Context) (string, map[string]string, error) {
-	rows, err := l.svc.QueryContext(ctx, clusterRankingQuery, l.id)
+	rows, err := l.svc.reader().QueryContext(ctx, clusterRankingQuery, l.id)
 	if err != nil {
 		return "", nil, err
 	}
@@ -418,7 +440,7 @@ func (l *managedList) ensureHelixMetadata(ctx context.Context, interval time.Dur
 	l.nextDescription = time.Now().Add(l.descriptionRetry)
 
 	var previous []string
-	rows, err := l.svc.QueryContext(ctx, "SELECT text FROM descriptions WHERE cluster=?", l.id)
+	rows, err := l.svc.reader().QueryContext(ctx, "SELECT text FROM descriptions WHERE cluster=?", l.id)
 	if err != nil {
 		return err
 	}
@@ -459,7 +481,7 @@ func (l *managedList) ensureHelixMetadata(ctx context.Context, interval time.Dur
 	}
 	prev := append(previous, legacy, oldHandleDescription, helixDescription(l.targetActor))
 	err = l.svc.withOwnerWrite(ctx, func() error {
-		if err := l.svc.api.EnsureMentionList(ctx, l.listURI, name, mentions, nil, prev...); err != nil {
+		if err := l.svc.api.EnsureMentionList(ctx, l.listURI, name, mentions, isHelixDescription, prev...); err != nil {
 			return err
 		}
 		if iconErr := l.svc.api.EnsureBotanicalIcon(ctx, l.listURI, palustre.Fern); iconErr != nil {
@@ -485,7 +507,7 @@ func (l *managedList) ensureCapensisMetadata(ctx context.Context, interval time.
 	l.nextDescription = time.Now().Add(l.descriptionRetry)
 
 	err := l.svc.withOwnerWrite(ctx, func() error {
-		if err := l.svc.api.EnsureList(ctx, l.listURI, capensisDescription(l.targetPDS)); err != nil {
+		if err := l.svc.api.EnsureList(ctx, l.listURI, capensisDescription(l.targetPDS), capensisPreviousDescription(l.targetPDS)); err != nil {
 			return err
 		}
 		iconCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

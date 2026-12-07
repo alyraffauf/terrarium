@@ -12,46 +12,88 @@ import (
 )
 
 // Follow list change selection supporting both Trifolium (include_targets=1)
-// and Helix (include_targets=0). When ?5=1, only removals (include=0) are
-// returned so global removal priority runs across every list before additions.
-const nextFollowChange = `
-WITH watched AS (SELECT target FROM cluster_targets WHERE cluster=?1),
-eligible(did) AS (
-    SELECT target FROM watched WHERE ?4=1 AND target<>?3 AND target NOT IN (SELECT target FROM edges WHERE actor=?3)
+// and Helix (include_targets=0). Removals and additions use separate queries so
+// global removal priority avoids computing full eligible sets across all lists.
+const nextFollowRemove = `
+WITH candidates(did) AS (
+    SELECT did FROM published WHERE cluster=?1
     UNION
-    SELECT actor AS did FROM qualifying_follows JOIN cluster_targets USING(target)
-    WHERE cluster=?1 AND actor<>?3 AND actor NOT IN (SELECT target FROM edges WHERE actor=?3)
-      AND (?4=1 OR actor NOT IN (SELECT target FROM watched))
-    GROUP BY actor HAVING count(DISTINCT target)>=?2
+    SELECT did FROM pending WHERE cluster=?1
 ),
-changes AS (
-    SELECT did FROM (SELECT did FROM published WHERE cluster=?1 EXCEPT SELECT did FROM eligible)
-    UNION ALL SELECT did FROM (SELECT did FROM eligible EXCEPT SELECT did FROM published WHERE cluster=?1)
-    UNION ALL SELECT did FROM pending WHERE cluster=?1
+unblocked(did) AS (
+    SELECT did FROM candidates
+    EXCEPT
+    SELECT w.did FROM audit_wait w JOIN scans s ON s.did=w.did WHERE w.cluster=?1
 )
-SELECT did, did IN (SELECT did FROM eligible) AS include FROM changes
-WHERE did NOT IN (SELECT did FROM retries WHERE cluster=?1 AND due>unixepoch())
-  AND (did NOT IN (SELECT did FROM eligible) OR NOT EXISTS (SELECT 1 FROM scans WHERE did=?3))
-  AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN scans s ON s.did=w.did WHERE w.cluster=?1 AND w.did=changes.did)
-  AND (?5=0 OR did NOT IN (SELECT did FROM eligible))
-ORDER BY include, (did IN (SELECT target FROM watched)) DESC, did LIMIT 1`
+SELECT c.did FROM unblocked c
+WHERE (c.did=?3
+       OR EXISTS (SELECT 1 FROM edges e WHERE e.target=c.did AND e.actor=?3)
+       OR NOT (
+           (?4=1 AND EXISTS (SELECT 1 FROM cluster_targets t WHERE t.cluster=?1 AND t.target=c.did))
+           OR ((?4=1 OR NOT EXISTS (SELECT 1 FROM cluster_targets t WHERE t.cluster=?1 AND t.target=c.did))
+               AND (SELECT count(DISTINCT e.target) FROM qualifying_follows e JOIN cluster_targets t USING(target)
+                    WHERE t.cluster=?1 AND e.actor=c.did) >= ?2)
+       ))
+  AND NOT EXISTS (SELECT 1 FROM retries r WHERE r.cluster=?1 AND r.did=c.did AND r.due>unixepoch())
+ORDER BY (EXISTS (SELECT 1 FROM cluster_targets t WHERE t.cluster=?1 AND t.target=c.did)) DESC, c.did LIMIT 1`
 
-const nextCapensisChange = `
-WITH eligible(did) AS (
-    SELECT did FROM pds_members
-    WHERE pds=?1 AND did<>?3 AND did NOT IN (SELECT target FROM edges WHERE actor=?3)
+const nextFollowAdd = `
+WITH watched(target) AS (SELECT target FROM cluster_targets WHERE cluster=?1),
+eligible(did) AS (
+    SELECT target FROM watched WHERE ?4=1 AND target<>?3
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target=watched.target AND e.actor=?3)
+    UNION
+    SELECT q.actor AS did FROM qualifying_follows q JOIN cluster_targets t USING(target)
+    WHERE t.cluster=?1 AND q.actor<>?3
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target=q.actor AND e.actor=?3)
+      AND (?4=1 OR NOT EXISTS (SELECT 1 FROM cluster_targets w WHERE w.cluster=?1 AND w.target=q.actor))
+    GROUP BY q.actor HAVING count(DISTINCT q.target)>=?2
 ),
-changes AS (
-    SELECT did FROM (SELECT did FROM published WHERE cluster=?2 EXCEPT SELECT did FROM eligible)
-    UNION ALL SELECT did FROM (SELECT did FROM eligible EXCEPT SELECT did FROM published WHERE cluster=?2)
-    UNION ALL SELECT did FROM pending WHERE cluster=?2
+candidates(did) AS (
+    SELECT did FROM eligible WHERE NOT EXISTS (SELECT 1 FROM published p WHERE p.cluster=?1 AND p.did=eligible.did)
+    UNION
+    SELECT p.did FROM pending p WHERE p.cluster=?1 AND p.did IN (SELECT did FROM eligible)
 )
-SELECT did, did IN (SELECT did FROM eligible) AS include FROM changes
-WHERE did NOT IN (SELECT did FROM retries WHERE cluster=?2 AND due>unixepoch())
-  AND (did NOT IN (SELECT did FROM eligible) OR NOT EXISTS (SELECT 1 FROM scans WHERE did=?3))
-  AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN pds_checks c ON c.did=w.did WHERE w.cluster=?2 AND w.did=changes.did)
-  AND (?4=0 OR did NOT IN (SELECT did FROM eligible))
-ORDER BY include, did LIMIT 1`
+SELECT c.did FROM candidates c
+WHERE NOT EXISTS (SELECT 1 FROM scans WHERE did=?3)
+  AND NOT EXISTS (SELECT 1 FROM retries r WHERE r.cluster=?1 AND r.did=c.did AND r.due>unixepoch())
+  AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN scans s ON s.did=w.did WHERE w.cluster=?1 AND w.did=c.did)
+ORDER BY (EXISTS (SELECT 1 FROM cluster_targets t WHERE t.cluster=?1 AND t.target=c.did)) DESC, c.did LIMIT 1`
+
+const nextCapensisRemove = `
+WITH candidates(did) AS (
+    SELECT did FROM published WHERE cluster=?2
+    UNION
+    SELECT did FROM pending WHERE cluster=?2
+),
+unblocked(did) AS (
+    SELECT did FROM candidates
+    EXCEPT
+    SELECT w.did FROM audit_wait w JOIN pds_checks pc ON pc.did=w.did WHERE w.cluster=?2
+)
+SELECT c.did FROM unblocked c
+WHERE (c.did=?3
+       OR EXISTS (SELECT 1 FROM edges e WHERE e.target=c.did AND e.actor=?3)
+       OR NOT EXISTS (SELECT 1 FROM pds_members m WHERE m.pds=?1 AND m.did=c.did))
+  AND NOT EXISTS (SELECT 1 FROM retries r WHERE r.cluster=?2 AND r.did=c.did AND r.due>unixepoch())
+ORDER BY c.did LIMIT 1`
+
+const nextCapensisAdd = `
+SELECT c.did FROM (
+    SELECT m.did FROM pds_members m
+    WHERE m.pds=?1 AND m.did<>?3
+      AND NOT EXISTS (SELECT 1 FROM published p WHERE p.cluster=?2 AND p.did=m.did)
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target=m.did AND e.actor=?3)
+    UNION
+    SELECT p.did FROM pending p
+    WHERE p.cluster=?2 AND p.did<>?3
+      AND EXISTS (SELECT 1 FROM pds_members m WHERE m.pds=?1 AND m.did=p.did)
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target=p.did AND e.actor=?3)
+) c
+WHERE NOT EXISTS (SELECT 1 FROM scans WHERE did=?3)
+  AND NOT EXISTS (SELECT 1 FROM retries r WHERE r.cluster=?2 AND r.did=c.did AND r.due>unixepoch())
+  AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN pds_checks pc ON pc.did=w.did WHERE w.cluster=?2 AND w.did=c.did)
+ORDER BY c.did LIMIT 1`
 
 // auditMembers performs ONE owner app.bsky.graph.listitem walk across ALL
 // managed Capensis, Helix, and Trifolium lists and updates local items,
@@ -143,31 +185,35 @@ SELECT cluster,did FROM published WHERE cluster=? EXCEPT SELECT cluster,did FROM
 	})
 }
 
-func (l *managedList) nextDueChange(ctx context.Context, removalsOnly bool) (did string, include bool, err error) {
-	remFlag := 0
-	if removalsOnly {
-		remFlag = 1
-	}
+func (l *managedList) nextDueChange(ctx context.Context, include bool) (did string, err error) {
 	if l.kind == kindCapensis {
-		err = l.svc.QueryRowContext(ctx, nextCapensisChange, l.targetPDS, l.id, l.svc.owner, remFlag).Scan(&did, &include)
-		return did, include, err
+		query := nextCapensisRemove
+		if include {
+			query = nextCapensisAdd
+		}
+		err = l.svc.reader().QueryRowContext(ctx, query, l.targetPDS, l.id, l.svc.owner).Scan(&did)
+		return did, err
 	}
 	incTargets := 0
 	if l.includeTargets {
 		incTargets = 1
 	}
-	err = l.svc.QueryRowContext(ctx, nextFollowChange, l.id, l.threshold, l.svc.owner, incTargets, remFlag).Scan(&did, &include)
-	return did, include, err
+	query := nextFollowRemove
+	if include {
+		query = nextFollowAdd
+	}
+	err = l.svc.reader().QueryRowContext(ctx, query, l.id, l.threshold, l.svc.owner, incTargets).Scan(&did)
+	return did, err
 }
 
-func (l *managedList) publishOne(ctx context.Context, removalsOnly bool) error {
+func (l *managedList) publishOne(ctx context.Context, include bool) error {
 	if err := l.ensureMetadata(ctx); err != nil {
 		return err
 	}
 	if !l.listValidated {
 		return sql.ErrNoRows
 	}
-	did, include, err := l.nextDueChange(ctx, removalsOnly)
+	did, err := l.nextDueChange(ctx, include)
 	if err != nil {
 		return err
 	}
@@ -178,7 +224,7 @@ func (l *managedList) publishOne(ctx context.Context, removalsOnly bool) error {
 	check := func(ctx context.Context) error {
 		var eligible, ownerScanning bool
 		if l.kind == kindCapensis {
-			err := l.svc.QueryRowContext(ctx, `SELECT ?1<>?2
+			err := l.svc.reader().QueryRowContext(ctx, `SELECT ?1<>?2
 AND NOT EXISTS(SELECT 1 FROM edges WHERE actor=?2 AND target=?1)
 AND EXISTS(SELECT 1 FROM pds_members WHERE pds=?3 AND did=?1),
 EXISTS(SELECT 1 FROM scans WHERE did=?2)`, did, l.svc.owner, l.targetPDS).Scan(&eligible, &ownerScanning)
@@ -194,7 +240,7 @@ EXISTS(SELECT 1 FROM scans WHERE did=?2)`, did, l.svc.owner, l.targetPDS).Scan(&
 		if l.includeTargets {
 			incTargets = 1
 		}
-		err := l.svc.QueryRowContext(ctx, `SELECT ?1<>?2
+		err := l.svc.reader().QueryRowContext(ctx, `SELECT ?1<>?2
 AND NOT EXISTS(SELECT 1 FROM edges WHERE actor=?2 AND target=?1)
 AND (
     (?5=1 AND EXISTS(SELECT 1 FROM cluster_targets WHERE cluster=?3 AND target=?1))
@@ -265,7 +311,7 @@ func (a *Service) publishStep(ctx context.Context, lists []*managedList, rrCurso
 	}
 	// Pass 1: Global priority for removals across every list.
 	for _, l := range lists {
-		err := l.publishOne(ctx, true)
+		err := l.publishOne(ctx, false)
 		if err == nil {
 			return true
 		}
@@ -279,7 +325,7 @@ func (a *Service) publishStep(ctx context.Context, lists []*managedList, rrCurso
 	for offset := 0; offset < n; offset++ {
 		idx := (start + offset) % n
 		l := lists[idx]
-		err := l.publishOne(ctx, false)
+		err := l.publishOne(ctx, true)
 		if err == nil {
 			*rrCursor = (idx + 1) % n
 			return true
