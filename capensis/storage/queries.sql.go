@@ -59,6 +59,20 @@ func (q *Queries) ClearNewFollows(ctx context.Context) error {
 	return err
 }
 
+const deleteRosterEntry = `-- name: DeleteRosterEntry :exec
+DELETE FROM pds_roster WHERE pds=? AND did=?
+`
+
+type DeleteRosterEntryParams struct {
+	Pds string
+	Did string
+}
+
+func (q *Queries) DeleteRosterEntry(ctx context.Context, arg DeleteRosterEntryParams) error {
+	_, err := q.db.ExecContext(ctx, deleteRosterEntry, arg.Pds, arg.Did)
+	return err
+}
+
 const dirtyFollows = `-- name: DirtyFollows :exec
 UPDATE sync_state SET follow_version=follow_version+1 WHERE id=1
 `
@@ -158,6 +172,23 @@ func (q *Queries) GetState(ctx context.Context) (SyncState, error) {
 	return i, err
 }
 
+const hasMemberRecord = `-- name: HasMemberRecord :one
+SELECT EXISTS(SELECT 1 FROM list_members WHERE pds=? AND did=? AND rkey=?)
+`
+
+type HasMemberRecordParams struct {
+	Pds  string
+	Did  string
+	Rkey string
+}
+
+func (q *Queries) HasMemberRecord(ctx context.Context, arg HasMemberRecordParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasMemberRecord, arg.Pds, arg.Did, arg.Rkey)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const initializeCursor = `-- name: InitializeCursor :exec
 UPDATE sync_state SET cursor_us=? WHERE id=1 AND cursor_us=0
 `
@@ -211,6 +242,22 @@ func (q *Queries) JobStillCurrent(ctx context.Context, arg JobStillCurrentParams
 	return exists, err
 }
 
+const memberKeyCount = `-- name: MemberKeyCount :one
+SELECT COUNT(*) FROM list_members WHERE pds=? AND did=?
+`
+
+type MemberKeyCountParams struct {
+	Pds string
+	Did string
+}
+
+func (q *Queries) MemberKeyCount(ctx context.Context, arg MemberKeyCountParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, memberKeyCount, arg.Pds, arg.Did)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const memberKeys = `-- name: MemberKeys :many
 SELECT rkey FROM list_members WHERE pds=? AND did=? ORDER BY rkey
 `
@@ -233,6 +280,33 @@ func (q *Queries) MemberKeys(ctx context.Context, arg MemberKeysParams) ([]strin
 			return nil, err
 		}
 		items = append(items, rkey)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const membersByPDS = `-- name: MembersByPDS :many
+SELECT DISTINCT did FROM list_members WHERE pds=?
+`
+
+func (q *Queries) MembersByPDS(ctx context.Context, pds string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, membersByPDS, pds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var did string
+		if err := rows.Scan(&did); err != nil {
+			return nil, err
+		}
+		items = append(items, did)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -414,6 +488,45 @@ func (q *Queries) RetryJob(ctx context.Context, arg RetryJobParams) error {
 	return err
 }
 
+const rosterByPDS = `-- name: RosterByPDS :many
+SELECT did,active,status,audit_due FROM pds_roster WHERE pds=?
+`
+
+type RosterByPDSRow struct {
+	Did      string
+	Active   int64
+	Status   string
+	AuditDue int64
+}
+
+func (q *Queries) RosterByPDS(ctx context.Context, pds string) ([]RosterByPDSRow, error) {
+	rows, err := q.db.QueryContext(ctx, rosterByPDS, pds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RosterByPDSRow{}
+	for rows.Next() {
+		var i RosterByPDSRow
+		if err := rows.Scan(
+			&i.Did,
+			&i.Active,
+			&i.Status,
+			&i.AuditDue,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const saveCheckpoint = `-- name: SaveCheckpoint :exec
 UPDATE sync_state SET cursor_us=MAX(cursor_us,CAST(?1 AS INTEGER)),
  stream_seq=CASE WHEN CAST(?2 AS INTEGER)>0 AND (?3<>stream_endpoint OR CAST(?2 AS INTEGER)>stream_seq) THEN CAST(?2 AS INTEGER) ELSE stream_seq END,
@@ -454,4 +567,56 @@ func (q *Queries) TakeRescan(ctx context.Context) (int64, error) {
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const unrosteredMembers = `-- name: UnrosteredMembers :many
+SELECT DISTINCT m.did FROM list_members m
+WHERE m.pds=? AND NOT EXISTS (SELECT 1 FROM pds_roster r WHERE r.pds=m.pds AND r.did=m.did)
+`
+
+func (q *Queries) UnrosteredMembers(ctx context.Context, pds string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, unrosteredMembers, pds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var did string
+		if err := rows.Scan(&did); err != nil {
+			return nil, err
+		}
+		items = append(items, did)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const upsertRosterEntry = `-- name: UpsertRosterEntry :exec
+INSERT INTO pds_roster(pds,did,active,status,audit_due) VALUES(?,?,?,?,?)
+ON CONFLICT(pds,did) DO UPDATE SET active=excluded.active,status=excluded.status,audit_due=excluded.audit_due
+`
+
+type UpsertRosterEntryParams struct {
+	Pds      string
+	Did      string
+	Active   int64
+	Status   string
+	AuditDue int64
+}
+
+func (q *Queries) UpsertRosterEntry(ctx context.Context, arg UpsertRosterEntryParams) error {
+	_, err := q.db.ExecContext(ctx, upsertRosterEntry,
+		arg.Pds,
+		arg.Did,
+		arg.Active,
+		arg.Status,
+		arg.AuditDue,
+	)
+	return err
 }

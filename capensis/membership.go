@@ -20,10 +20,19 @@ type listTarget struct {
 	*session
 	pds            string
 	rescanInterval time.Duration
+	auditInterval  time.Duration
 	target         *xrpc.Client
 	listURI        string
 	inventory      atomic.Pointer[map[string]bool]
+	scanned        atomic.Bool
 	paused         atomic.Bool
+}
+
+func (api *listTarget) effectiveAuditInterval() time.Duration {
+	if api.auditInterval > 0 {
+		return api.auditInterval
+	}
+	return max(defaultAuditInterval, api.rescanInterval)
 }
 
 var recordKey = palustre.RecordKey

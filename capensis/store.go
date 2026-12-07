@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/alyraffauf/terrarium/capensis/storage"
@@ -13,8 +14,9 @@ import (
 )
 
 type store struct {
-	conn    *sql.DB
-	queries *storage.Queries
+	conn         *sql.DB
+	queries      *storage.Queries
+	writeTxCount atomic.Uint64
 }
 type job struct {
 	DID        string
@@ -35,6 +37,7 @@ func openStore(path string) (*store, error) {
 }
 
 func (db *store) transaction(ctx context.Context, apply func(*storage.Queries) error) error {
+	db.writeTxCount.Add(1)
 	tx, err := db.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -239,6 +242,121 @@ func (db *store) ApplyFollowSnapshot(ctx context.Context, version int64, follows
 			return err
 		}
 		return queries.ApplyFollowVersion(ctx, version)
+	})
+}
+
+func (db *store) rosterByPDS(ctx context.Context, pds string) (map[string]rosterEntry, error) {
+	rows, err := db.queries.RosterByPDS(ctx, pds)
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]rosterEntry, len(rows))
+	for _, row := range rows {
+		entries[row.Did] = rosterEntry{
+			Active:   row.Active != 0,
+			Status:   row.Status,
+			AuditDue: row.AuditDue,
+		}
+	}
+	return entries, nil
+}
+
+func (db *store) queueScans(ctx context.Context, dids []string) error {
+	if len(dids) == 0 {
+		return nil
+	}
+	return db.transaction(ctx, func(queries *storage.Queries) error {
+		for _, did := range dids {
+			if err := queries.QueueScan(ctx, did); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (db *store) applyRosterDiff(ctx context.Context, pds string, diff rosterDiff) error {
+	if diff.empty() {
+		return nil
+	}
+	return db.transaction(ctx, func(queries *storage.Queries) error {
+		for _, entry := range diff.Upserts {
+			var active int64
+			if entry.Active {
+				active = 1
+			}
+			if err := queries.UpsertRosterEntry(ctx, storage.UpsertRosterEntryParams{
+				Pds:      pds,
+				Did:      entry.DID,
+				Active:   active,
+				Status:   entry.Status,
+				AuditDue: entry.AuditDue,
+			}); err != nil {
+				return err
+			}
+		}
+		for _, did := range diff.Removals {
+			if err := queries.DeleteRosterEntry(ctx, storage.DeleteRosterEntryParams{Pds: pds, Did: did}); err != nil {
+				return err
+			}
+		}
+		for _, did := range diff.Departures {
+			if err := queries.QueueScan(ctx, did); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type inventoryEntry struct {
+	pds, did, key string
+}
+
+func (db *store) recordInventoryPage(ctx context.Context, entries []inventoryEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	var toRemember []inventoryEntry
+	queueSet := make(map[string]bool)
+	var toQueue []string
+	for _, entry := range entries {
+		exists, err := db.queries.HasMemberRecord(ctx, storage.HasMemberRecordParams{Pds: entry.pds, Did: entry.did, Rkey: entry.key})
+		if err != nil {
+			return err
+		}
+		if !exists {
+			toRemember = append(toRemember, entry)
+			if !queueSet[entry.did] {
+				queueSet[entry.did] = true
+				toQueue = append(toQueue, entry.did)
+			}
+			continue
+		}
+		count, err := db.queries.MemberKeyCount(ctx, storage.MemberKeyCountParams{Pds: entry.pds, Did: entry.did})
+		if err != nil {
+			return err
+		}
+		if count > 1 && !queueSet[entry.did] {
+			queueSet[entry.did] = true
+			toQueue = append(toQueue, entry.did)
+		}
+	}
+	if len(toRemember) == 0 && len(toQueue) == 0 {
+		return nil
+	}
+	return db.transaction(ctx, func(queries *storage.Queries) error {
+		for _, entry := range toRemember {
+			if err := queries.RememberMember(ctx, storage.RememberMemberParams{Pds: entry.pds, Did: entry.did, Rkey: entry.key}); err != nil {
+				return err
+			}
+		}
+		for _, did := range toQueue {
+			if err := queries.QueueScan(ctx, did); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

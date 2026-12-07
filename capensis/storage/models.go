@@ -23,6 +23,14 @@ type NewFollow struct {
 	Did string
 }
 
+type PdsRoster struct {
+	Pds      string
+	Did      string
+	Active   int64
+	Status   string
+	AuditDue int64
+}
+
 type Pending struct {
 	Did        string
 	Generation int64

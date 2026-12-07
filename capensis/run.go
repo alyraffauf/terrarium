@@ -61,6 +61,15 @@ func Run(ctx context.Context, cfg Config) (result error) {
 	inventory := &inventoryScan{checks: make(map[string]time.Time)}
 	for _, target := range targets {
 		inventory.checkTarget(ctx, target, db)
+		if persisted, err := db.rosterByPDS(ctx, target.pds); err != nil {
+			return err
+		} else if len(persisted) > 0 {
+			accounts := make(map[string]bool, len(persisted))
+			for did := range persisted {
+				accounts[did] = true
+			}
+			target.inventory.Store(&accounts)
+		}
 	}
 	if err := db.initializeCursor(ctx); err != nil {
 		return err
@@ -177,7 +186,7 @@ func rescanLoop(ctx context.Context, targets []*listTarget, db *store, rescan <-
 		scanDue(ctx, targets, db, next, failures, time.Now())
 		allScanned := true
 		for _, target := range targets {
-			if target.inventory.Load() == nil {
+			if !target.scanned.Load() {
 				allScanned = false
 			}
 		}
@@ -220,12 +229,27 @@ func rescanLoop(ctx context.Context, targets []*listTarget, db *store, rescan <-
 }
 
 func (api *listTarget) backfill(ctx context.Context, db *store) error {
-	// Recheck former members too, including accounts omitted from listRepos.
-	err := db.queueMembers(ctx, api.pds)
+	return api.backfillAt(ctx, db, time.Now())
+}
+
+func (api *listTarget) backfillAt(ctx context.Context, db *store, now time.Time) error {
+	previous, err := db.rosterByPDS(ctx, api.pds)
 	if err != nil {
 		return err
 	}
+	// Members not yet present in the persisted roster (for example after an
+	// upgrade or external list repair) still need verification even if a page fails.
+	unrostered, err := db.queries.UnrosteredMembers(ctx, api.pds)
+	if err != nil {
+		return err
+	}
+	if err := db.queueScans(ctx, unrostered); err != nil {
+		return err
+	}
+	nowUnix := now.Unix()
+	scanned := map[string]rosterEntry{}
 	accounts := map[string]bool{}
+	queued := map[string]bool{}
 	seen := map[string]bool{}
 	cursor := ""
 	for {
@@ -241,26 +265,40 @@ func (api *listTarget) backfill(ctx context.Context, db *store) error {
 		if page.Repos == nil {
 			return fmt.Errorf("PDS response has no repos array")
 		}
-		err = db.transaction(ctx, func(q *storage.Queries) error {
-			for _, repo := range page.Repos {
-				if repo == nil {
-					return fmt.Errorf("PDS response includes a null repository")
-				}
-				if _, err := syntax.ParseDID(repo.Did); err != nil {
-					return err
-				}
-				accounts[repo.Did] = true
-				if err := q.QueueScan(ctx, repo.Did); err != nil {
-					return err
-				}
+		var pageQueue []string
+		for _, repo := range page.Repos {
+			if repo == nil {
+				return fmt.Errorf("PDS response includes a null repository")
 			}
-			return nil
-		})
-		if err != nil {
+			if _, err := syntax.ParseDID(repo.Did); err != nil {
+				return err
+			}
+			active := repo.Active == nil || *repo.Active
+			status := ""
+			if repo.Status != nil {
+				status = *repo.Status
+			}
+			scanned[repo.Did] = rosterEntry{Active: active, Status: status}
+			accounts[repo.Did] = true
+			if !queued[repo.Did] && needsRosterCheck(previous, repo.Did, active, status, nowUnix) {
+				queued[repo.Did] = true
+				pageQueue = append(pageQueue, repo.Did)
+			}
+		}
+		if err := db.queueScans(ctx, pageQueue); err != nil {
 			return err
 		}
 		if page.Cursor == nil || *page.Cursor == "" {
+			members, err := db.queries.MembersByPDS(ctx, api.pds)
+			if err != nil {
+				return err
+			}
+			diff := diffRoster(api.pds, previous, scanned, members, now, api.effectiveAuditInterval())
+			if err := db.applyRosterDiff(ctx, api.pds, diff); err != nil {
+				return err
+			}
 			api.inventory.Store(&accounts)
+			api.scanned.Store(true)
 			return nil
 		}
 		if seen[*page.Cursor] {
@@ -358,16 +396,18 @@ func (scan *inventoryScan) step(ctx context.Context, targets []*listTarget, db *
 	}
 
 	api := targets[0]
+	var entries []inventoryEntry
 	next, err := palustre.ListItemPage(ctx, api.Client, scan.cursor, func(list, did, key string) error {
 		target := scan.lists[list]
 		if target == nil || target.paused.Load() {
 			return nil
 		}
-		if err := db.RememberMember(ctx, target.pds, did, key); err != nil {
-			return err
-		}
-		return db.queueScan(ctx, did)
+		entries = append(entries, inventoryEntry{pds: target.pds, did: did, key: key})
+		return nil
 	})
+	if err == nil {
+		err = db.recordInventoryPage(ctx, entries)
+	}
 	if err == nil && next != "" {
 		if !scan.seen[next] {
 			scan.seen[next] = true

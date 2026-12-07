@@ -79,3 +79,27 @@ SELECT EXISTS(SELECT 1 FROM list_members WHERE list_members.did=sqlc.arg(did) UN
 
 -- name: PruneNetworkJobs :execrows
 DELETE FROM pending WHERE did IN (SELECT pending.did FROM pending WHERE pending.local_work=0 LIMIT 2000);
+
+-- name: RosterByPDS :many
+SELECT did,active,status,audit_due FROM pds_roster WHERE pds=?;
+
+-- name: UpsertRosterEntry :exec
+INSERT INTO pds_roster(pds,did,active,status,audit_due) VALUES(?,?,?,?,?)
+ON CONFLICT(pds,did) DO UPDATE SET active=excluded.active,status=excluded.status,audit_due=excluded.audit_due;
+
+-- name: DeleteRosterEntry :exec
+DELETE FROM pds_roster WHERE pds=? AND did=?;
+
+-- name: UnrosteredMembers :many
+SELECT DISTINCT m.did FROM list_members m
+WHERE m.pds=? AND NOT EXISTS (SELECT 1 FROM pds_roster r WHERE r.pds=m.pds AND r.did=m.did);
+
+-- name: MembersByPDS :many
+SELECT DISTINCT did FROM list_members WHERE pds=?;
+
+-- name: HasMemberRecord :one
+SELECT EXISTS(SELECT 1 FROM list_members WHERE pds=? AND did=? AND rkey=?);
+
+-- name: MemberKeyCount :one
+SELECT COUNT(*) FROM list_members WHERE pds=? AND did=?;
+
