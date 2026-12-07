@@ -6,6 +6,7 @@ Terrarium keeps Bluesky moderation lists up to date. Give it a post, an account,
 
 | If you want to list… | Run | What you get |
 | --- | --- | --- |
+| Any combination of the above in one small-VPS process | [Terrarium](terrarium/README.md) | One binary, one SQLite database, one Jetstream stream, and one shared follow verifier serving Capensis, Helix, Trifolium, and Cordata lists while preserving every existing list URI. |
 | Everyone who liked or reposted a particular post | [Cordata](cordata/README.md) | One list for the post. Cordata removes an account once both its like and its repost are gone. |
 | Followers of individual accounts | [Helix](helix/README.md) | A separate list for each target. |
 | Accounts that follow several people in a group | [Trifolium](trifolium/README.md) | One list per group, including the watched accounts themselves. You choose how many distinct targets a follower must follow to qualify. |

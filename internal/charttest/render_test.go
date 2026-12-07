@@ -100,6 +100,7 @@ func TestRenderedDaemonArguments(t *testing.T) {
 		{"helix", "accounts", []string{"a.example", "b.example"}, []string{"--account=a.example", "--account=b.example"}},
 		{"cordata", "post", "at://did:example:a/app.bsky.feed.post/key", []string{"at://did:example:a/app.bsky.feed.post/key"}},
 		{"trifolium", "accounts", []string{"a.example", "b.example"}, []string{"--accounts=a.example,b.example"}},
+		{"terrarium", "helixAccounts", []string{"a.example", "b.example"}, []string{"--helix-account=a.example", "--helix-account=b.example"}},
 	}
 	for _, app := range apps {
 		t.Run(app.name, func(t *testing.T) {
@@ -157,7 +158,7 @@ func TestRenderedDaemonArguments(t *testing.T) {
 }
 
 func TestMetricsPortsAgree(t *testing.T) {
-	for _, app := range []string{"helix", "capensis", "cordata", "trifolium"} {
+	for _, app := range []string{"helix", "capensis", "cordata", "trifolium", "terrarium"} {
 		for _, n := range []int{8081, 9090, 18128} {
 			values := map[string]any{"identifier": "owner.example", "existingSecret": "secret", "post": "at://did:example:a/app.bsky.feed.post/key", "pds": []string{"a.example"}, "accounts": []string{"a.example"}, "metrics": map[string]any{"enabled": true, "port": n}}
 			docs, err := render(t, app, values)
@@ -190,7 +191,7 @@ func TestMetricsPortsAgree(t *testing.T) {
 }
 
 func TestMetricsServiceNameFitsHelmReleases(t *testing.T) {
-	for _, app := range []string{"helix", "capensis", "cordata", "trifolium"} {
+	for _, app := range []string{"helix", "capensis", "cordata", "trifolium", "terrarium"} {
 		t.Run(app, func(t *testing.T) {
 			values := map[string]any{"identifier": "owner.example", "existingSecret": "secret", "post": "at://did:example:a/app.bsky.feed.post/key", "pds": []string{"a.example"}, "accounts": []string{"a.example"}, "metrics": map[string]any{"enabled": true}}
 			names := map[string]bool{}
@@ -248,7 +249,7 @@ func TestDefaultClusterHasOneSource(t *testing.T) {
 }
 
 func TestNumericIntervalsRenderAsSeconds(t *testing.T) {
-	for _, app := range []string{"capensis", "helix", "cordata", "trifolium"} {
+	for _, app := range []string{"capensis", "helix", "cordata", "trifolium", "terrarium"} {
 		for _, value := range []any{6, "6"} {
 			docs, err := render(t, app, map[string]any{
 				"identifier": "owner.example", "existingSecret": "secret", "accounts": []string{"a.example"}, "pds": []string{"a.example"},

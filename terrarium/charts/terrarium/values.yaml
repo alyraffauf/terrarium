@@ -1,0 +1,54 @@
+image:
+  repository: ghcr.io/alyraffauf/terrarium/terrarium
+  tag: latest
+  pullPolicy: Always
+identifier: ""
+existingSecret: ""
+passwordKey: app-password
+loginPDS: ""
+constellation: https://constellation.microcosm.blue
+appview: https://public.api.bsky.app
+slingshot: https://slingshot.aly.town
+jetstream: wss://jetstream.waow.tech
+
+# Any combination of Capensis PDSes, Helix accounts, Trifolium clusters, and Cordata posts.
+pds: []
+pdsLists: []
+helixAccounts: []
+helixLists: []
+accounts: []
+threshold: 2
+clusters: {}
+posts: []
+
+writeInterval: 6s
+rescanInterval: 24h
+pdsRescanInterval: 1h
+pdsAuditInterval: 168h
+postRescanInterval: 5m
+maxPostRescanInterval: 2h
+verificationWorkers: 16
+verificationPageBurst: 4
+
+persistence:
+  existingClaim: ""
+  size: 1Gi
+  # null uses the cluster's default storage class; "" disables dynamic provisioning.
+  storageClass: null
+health:
+  port: 8081
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+nodeSelector: {}
+metrics:
+  enabled: false
+  port: 9090
+analytics:
+  enabled: false
+  port: 9091
+readObserverURL: ""
