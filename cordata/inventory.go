@@ -12,9 +12,10 @@ import (
 // and finishes reconciling before requesting another. Only requests present at
 // the start of a walk can use its records.
 type ownerInventories struct {
-	mu      sync.Mutex
-	pending map[string]*inventoryRequest
-	walking chan struct{}
+	mu          sync.Mutex
+	pending     map[string]*inventoryRequest
+	walking     chan struct{}
+	readFollows func(context.Context, *xrpc.Client) (map[string]bool, error)
 }
 
 type inventoryRequest struct {
@@ -94,8 +95,15 @@ func (req *inventoryRequest) read(ctx context.Context, client *xrpc.Client) (inv
 		})
 		var excluded map[string]bool
 		if err == nil {
-			excluded, err = palustre.FetchFollows(ctx, client, client.Auth.Did)
+			if owner.readFollows != nil {
+				excluded, err = owner.readFollows(ctx, client)
+			} else {
+				excluded, err = palustre.FetchFollows(ctx, client, client.Auth.Did)
+			}
 			if err == nil {
+				if excluded == nil {
+					excluded = make(map[string]bool, 1)
+				}
 				excluded[client.Auth.Did] = true
 			}
 		}

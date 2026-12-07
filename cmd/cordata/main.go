@@ -12,6 +12,7 @@ import (
 	"github.com/alyraffauf/terrarium/cmd/internal/settings"
 	"github.com/alyraffauf/terrarium/cordata"
 	"github.com/alyraffauf/terrarium/palustre"
+	"github.com/spf13/cast"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -43,6 +44,10 @@ func command() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			maxRescan, err := cast.ToDurationE(config.Get("max-rescan-interval"))
+			if err != nil {
+				return fmt.Errorf("max-rescan-interval: %w", err)
+			}
 			return cordata.Run(cmd.Context(), cordata.Config{
 				Config: palustre.Config{
 					Identifier:    config.GetString("identifier"),
@@ -53,8 +58,9 @@ func command() *cobra.Command {
 				},
 				Constellation: config.GetString("constellation"), AppView: config.GetString("appview"),
 				HealthAddress: config.GetString("health-address"), MetricsAddress: config.GetString("metrics-address"),
-				Posts:          args,
-				RescanInterval: intervals.Rescan,
+				Posts:             args,
+				RescanInterval:    intervals.Rescan,
+				MaxRescanInterval: maxRescan,
 			})
 		},
 	}
@@ -67,7 +73,8 @@ func command() *cobra.Command {
 	flags.String("slingshot", "https://slingshot.aly.town", "Identity resolver URL")
 	flags.String("constellation", palustre.DefaultConstellation, "Constellation backlink index URL")
 	flags.String("appview", "https://public.api.bsky.app", "AppView for post likes and reposts")
-	flags.Duration("rescan-interval", 5*time.Minute, "Time between completed list scans")
+	flags.Duration("rescan-interval", 5*time.Minute, "Base time between completed list scans")
+	flags.Duration("max-rescan-interval", 2*time.Hour, "Maximum backoff interval for unchanged posts")
 	flags.Duration("write-interval", palustre.DefaultWriteInterval, "Minimum interval between writes")
 	if err := config.BindPFlags(flags); err != nil {
 		panic(err)

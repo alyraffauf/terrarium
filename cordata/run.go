@@ -69,12 +69,32 @@ type ownerSession struct {
 	inventories ownerInventories
 	readSlots   chan struct{}
 	readHosts   palustre.HostLimiter
+	sharedHosts *palustre.HostLimiter
+	writeFn     func(context.Context, func() error) error
+	pauseFn     func(context.Context, time.Duration) bool
 	initSlots   sync.Once
 	*palustre.Session
 	mu sync.Mutex
 }
 
+func (owner *ownerSession) hosts() *palustre.HostLimiter {
+	if owner.sharedHosts != nil {
+		return owner.sharedHosts
+	}
+	return &owner.readHosts
+}
+
+func (owner *ownerSession) pause(ctx context.Context, d time.Duration) bool {
+	if owner.pauseFn != nil {
+		return owner.pauseFn(ctx, d)
+	}
+	return palustre.Pause(ctx, d)
+}
+
 func (owner *ownerSession) write(ctx context.Context, apply func() error) error {
+	if owner.writeFn != nil {
+		return owner.writeFn(ctx, apply)
+	}
 	resume := palustre.HealthWait(ctx)
 	owner.mu.Lock()
 	resume()
@@ -96,8 +116,13 @@ func (owner *ownerSession) reader(ctx context.Context) *xrpc.Client {
 	return &client
 }
 
-const likeCollection = "app.bsky.feed.like"
-const repostCollection = "app.bsky.feed.repost"
+const (
+	likeCollection           = "app.bsky.feed.like"
+	repostCollection         = "app.bsky.feed.repost"
+	defaultMaxQuietInterval  = 2 * time.Hour
+	defaultAbsentBacklinkTTL = 6 * time.Hour
+	maxAbsentCacheEntries    = 50_000
+)
 
 type reactionKey struct{ did, collection, rkey string }
 
@@ -107,8 +132,30 @@ type verificationRetry struct {
 }
 
 type postScan struct {
-	post, list string
-	retries    map[reactionKey]verificationRetry
+	post, list     string
+	retries        map[reactionKey]verificationRetry
+	absentUntil    map[reactionKey]time.Time
+	absentTTL      time.Duration
+	lastMembers    map[string]bool
+	hasLastMembers bool
+	quietPasses    int
+}
+
+func quietPostDelay(base, maxDelay time.Duration, quietPasses int) time.Duration {
+	if maxDelay <= 0 {
+		maxDelay = max(defaultMaxQuietInterval, base)
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	delay := base
+	for range quietPasses {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return delay
 }
 
 func appViewActors(ctx context.Context, view *xrpc.Client, post, collection string) (map[string]bool, error) {
@@ -178,6 +225,7 @@ func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Cl
 	}
 	items, err := partition.read(ctx, api.reader(ctx))
 	if err != nil {
+		scan.quietPasses = 0
 		return err
 	}
 	for did := range partition.excluded {
@@ -190,6 +238,7 @@ func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Cl
 		}
 	}
 	var firstFailure error
+	wrote := false
 	actors := slices.Sorted(maps.Keys(subjects))
 	slices.SortStableFunc(actors, func(a, b string) int {
 		if partition.excluded[a] == partition.excluded[b] {
@@ -202,8 +251,13 @@ func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Cl
 	})
 	for _, did := range actors {
 		palustre.HealthProgress(ctx)
+		have := len(items[did]) > 0
+		want := members[did]
+		if have != want || len(items[did]) > 1 {
+			wrote = true
+		}
 		if err := api.write(ctx, func() error {
-			return api.Reconcile(ctx, items, palustre.Membership{Target: post, ListURI: list, DID: did, Include: members[did]})
+			return api.Reconcile(ctx, items, palustre.Membership{Target: post, ListURI: list, DID: did, Include: want})
 		}); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -213,7 +267,19 @@ func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Cl
 			}
 		}
 	}
-	return errors.Join(firstFailure, discoveryErr)
+	syncErr := errors.Join(firstFailure, discoveryErr)
+	if syncErr == nil && len(uncertain) == 0 {
+		if scan.hasLastMembers && !wrote && maps.Equal(scan.lastMembers, members) {
+			scan.quietPasses++
+		} else {
+			scan.quietPasses = 0
+		}
+		scan.lastMembers = maps.Clone(members)
+		scan.hasLastMembers = true
+	} else {
+		scan.quietPasses = 0
+	}
+	return syncErr
 }
 
 func (scan *postScan) backlinks(ctx context.Context, api *ownerSession, endpoint, collection string, members map[string]bool, now func() time.Time) (map[string]bool, error) {
@@ -233,6 +299,11 @@ func (scan *postScan) backlinks(ctx context.Context, api *ownerSession, endpoint
 				continue
 			}
 			seen[key] = true
+			if scan.absentTTL > 0 {
+				if until, ok := scan.absentUntil[key]; ok && now().Before(until) {
+					continue
+				}
+			}
 			if _, deferred := nextRetries[key]; deferred {
 				continue
 			}
@@ -245,6 +316,7 @@ func (scan *postScan) backlinks(ctx context.Context, api *ownerSession, endpoint
 		type result struct {
 			key     reactionKey
 			matches bool
+			absent  bool
 			err     error
 		}
 		results := make(chan result, len(rows))
@@ -265,8 +337,8 @@ func (scan *postScan) backlinks(ctx context.Context, api *ownerSession, endpoint
 				defer done()
 				defer func() { <-api.readSlots }()
 				for _, row := range records {
-					ok, err := verifyReaction(ctx, api, row, scan.post)
-					results <- result{reactionKey{row.Did, collection, row.Rkey}, ok, err}
+					ok, absent, err := verifyReaction(ctx, api, row, scan.post)
+					results <- result{reactionKey{row.Did, collection, row.Rkey}, ok, absent, err}
 					if ok || ctx.Err() != nil {
 						break
 					}
@@ -295,7 +367,10 @@ func (scan *postScan) backlinks(ctx context.Context, api *ownerSession, endpoint
 			}
 			delete(scan.retries, key)
 			if verified.matches {
+				delete(scan.absentUntil, key)
 				members[key.did] = true
+			} else if verified.absent && scan.absentTTL > 0 {
+				scan.rememberAbsent(key, now())
 			}
 		}
 		return next, nil
@@ -323,14 +398,32 @@ func (scan *postScan) backlinks(ctx context.Context, api *ownerSession, endpoint
 	return uncertain, pageErr
 }
 
-func verifyReaction(ctx context.Context, api *ownerSession, row *palustre.Backlink, post string) (bool, error) {
+func (scan *postScan) rememberAbsent(key reactionKey, now time.Time) {
+	if scan.absentUntil == nil {
+		scan.absentUntil = make(map[reactionKey]time.Time)
+	}
+	if len(scan.absentUntil) >= maxAbsentCacheEntries {
+		for k, until := range scan.absentUntil {
+			if !now.Before(until) {
+				delete(scan.absentUntil, k)
+			}
+		}
+		if len(scan.absentUntil) >= maxAbsentCacheEntries {
+			// Clear the map rather than allowing unbounded growth under a noisy index.
+			clear(scan.absentUntil)
+		}
+	}
+	scan.absentUntil[key] = now.Add(scan.absentTTL)
+}
+
+func verifyReaction(ctx context.Context, api *ownerSession, row *palustre.Backlink, post string) (matches bool, confirmedAbsent bool, err error) {
 	doc, cached, err := api.CachedDID(ctx, row.Did)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	release, err := api.readHosts.Acquire(ctx, doc.PDS)
+	release, err := api.hosts().Acquire(ctx, doc.PDS)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer release()
 	client := &xrpc.Client{Host: doc.PDS, Client: api.HTTP}
@@ -338,29 +431,32 @@ func verifyReaction(ctx context.Context, api *ownerSession, row *palustre.Backli
 	record, err := atproto.RepoGetRecord(ctx, reader, "", row.Collection, row.Did, row.Rkey)
 	if cached && palustre.MayHaveMoved(err) {
 		if confirmErr := api.ConfirmPDS(ctx, row.Did, doc.PDS); confirmErr != nil {
-			return false, confirmErr
+			return false, false, confirmErr
 		}
 	}
 	if palustre.XRPCCode(err, "RecordNotFound") {
-		return false, nil
+		return false, true, nil
 	}
 	if err != nil {
-		return false, palustre.VerifyRepoReadError(ctx, reader, row.Did, err)
+		if statusErr := palustre.VerifyRepoReadError(ctx, reader, row.Did, err); statusErr != nil {
+			return false, false, statusErr
+		}
+		return false, true, nil
 	}
 	if record.Uri != "at://"+row.Did+"/"+row.Collection+"/"+row.Rkey || record.Value == nil {
-		return false, fmt.Errorf("invalid reaction record for %s", row.Did)
+		return false, false, fmt.Errorf("invalid reaction record for %s", row.Did)
 	}
 	switch v := record.Value.Val.(type) {
 	case *bsky.FeedLike:
 		if row.Collection == likeCollection && v.Subject != nil {
-			return v.Subject.Uri == post, nil
+			return v.Subject.Uri == post, false, nil
 		}
 	case *bsky.FeedRepost:
 		if row.Collection == repostCollection && v.Subject != nil {
-			return v.Subject.Uri == post, nil
+			return v.Subject.Uri == post, false, nil
 		}
 	}
-	return false, fmt.Errorf("invalid %s value for %s", row.Collection, row.Did)
+	return false, false, fmt.Errorf("invalid %s value for %s", row.Collection, row.Did)
 }
 
 type Config struct {
@@ -368,6 +464,7 @@ type Config struct {
 	AppView, Post, Constellation, MetricsAddress, HealthAddress string
 	Posts                                                       []string
 	RescanInterval                                              time.Duration
+	MaxRescanInterval                                           time.Duration
 }
 
 func Run(ctx context.Context, cfg Config) error {
@@ -434,10 +531,88 @@ func Run(ctx context.Context, cfg Config) error {
 	return nil
 }
 
+// EmbeddedConfig runs Cordata post workers inside a shared process (such as the
+// unified Terrarium daemon) using an existing authenticated session, write
+// coordinator, and owner-follow cache.
+type EmbeddedConfig struct {
+	Session           *palustre.Session
+	Health            *palustre.Health
+	Write             func(context.Context, func() error) error
+	ReadOwnerFollows  func(context.Context, *xrpc.Client) (map[string]bool, error)
+	Pause             func(context.Context, time.Duration) bool
+	HostLimiter       *palustre.HostLimiter
+	AppView           string
+	Constellation     string
+	Posts             []string
+	RescanInterval    time.Duration
+	MaxRescanInterval time.Duration
+}
+
+// ParsePosts validates post URLs or AT URIs without starting workers.
+func ParsePosts(inputs []string) ([]syntax.ATURI, error) {
+	uris := make([]syntax.ATURI, 0, len(inputs))
+	for _, input := range inputs {
+		uri, err := parsePost(input)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", input, err)
+		}
+		uris = append(uris, uri)
+	}
+	return uris, nil
+}
+
+// RunEmbedded maintains the configured posts using a caller-owned session.
+func RunEmbedded(ctx context.Context, cfg EmbeddedConfig) error {
+	if cfg.Session == nil || cfg.Session.Client == nil || cfg.Session.Client.Auth == nil {
+		return fmt.Errorf("cordata embedded mode requires an authenticated session")
+	}
+	if cfg.RescanInterval <= 0 {
+		cfg.RescanInterval = 5 * time.Minute
+	}
+	if len(cfg.Posts) == 0 {
+		return nil
+	}
+	uris, err := ParsePosts(cfg.Posts)
+	if err != nil {
+		return err
+	}
+	appView, err := palustre.NormalizePDS(cfg.AppView)
+	if err != nil {
+		return err
+	}
+	constellation, err := palustre.NormalizePDS(cfg.Constellation)
+	if err != nil {
+		return err
+	}
+	view := &xrpc.Client{Host: appView, Client: cfg.Session.HTTP}
+	owner := &ownerSession{
+		Session:     cfg.Session,
+		health:      cfg.Health,
+		sharedHosts: cfg.HostLimiter,
+		writeFn:     cfg.Write,
+		pauseFn:     cfg.Pause,
+		inventories: ownerInventories{readFollows: cfg.ReadOwnerFollows},
+	}
+	ownerDID := cfg.Session.Client.Auth.Did
+	runCfg := Config{
+		AppView:           appView,
+		Constellation:     constellation,
+		RescanInterval:    cfg.RescanInterval,
+		MaxRescanInterval: cfg.MaxRescanInterval,
+	}
+	var claimed sync.Map
+	var workers sync.WaitGroup
+	for _, uri := range uris {
+		workers.Go(func() { maintainPost(ctx, owner, view, runCfg, ownerDID, uri, &claimed) })
+	}
+	workers.Wait()
+	return nil
+}
+
 func maintainPost(ctx context.Context, owner *ownerSession, view *xrpc.Client, cfg Config, ownerDID string, uri syntax.ATURI, claimed *sync.Map) {
 	ctx, done := owner.health.Worker(ctx)
 	defer done()
-	var scan postScan
+	scan := postScan{absentTTL: defaultAbsentBacklinkTTL}
 	var retryDelay time.Duration
 	for ctx.Err() == nil {
 		palustre.HealthProgress(ctx)
@@ -469,8 +644,9 @@ func maintainPost(ctx context.Context, owner *ownerSession, view *xrpc.Client, c
 			delay = retryDelay
 		} else {
 			retryDelay = 0
+			delay = quietPostDelay(cfg.RescanInterval, cfg.MaxRescanInterval, scan.quietPasses)
 		}
-		if !palustre.Pause(ctx, delay) {
+		if !owner.pause(ctx, delay) {
 			break
 		}
 	}
