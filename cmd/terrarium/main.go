@@ -138,6 +138,13 @@ Flags override matching TERRARIUM_ environment variables (replace hyphens with u
 			if posts := config.GetStringSlice("post"); len(posts) > 0 {
 				cfg.Posts = posts
 			}
+			if rawPostLists := config.GetString("post-lists"); rawPostLists != "" {
+				parsed, err := terrarium.ParsePostLists(rawPostLists)
+				if err != nil {
+					return err
+				}
+				cfg.PostLists = parsed
+			}
 
 			return terrarium.Run(cmd.Context(), cfg)
 		},
@@ -166,6 +173,7 @@ Flags override matching TERRARIUM_ environment variables (replace hyphens with u
 	flags.Int("trifolium-threshold", 2, "Minimum distinct watched accounts followed for the default Trifolium cluster")
 	flags.String("trifolium-clusters", "", `Trifolium clusters JSON map, e.g. {"garden":{"accounts":["a.example"],"threshold":1}}`)
 	flags.StringSlice("post", nil, "Watched Cordata post URLs or AT URIs (repeatable or comma-separated)")
+	flags.String("post-lists", "", `Grouped Cordata post lists JSON map, e.g. {"reactions":{"posts":["at://..."],"list":"at://..."}}`)
 
 	flags.Duration("write-interval", palustre.DefaultFollowerWriteInterval, "Minimum interval between remote list writes")
 	flags.Duration("rescan-interval", 24*time.Hour, "Interval between full follower discovery passes")

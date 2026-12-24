@@ -202,15 +202,12 @@ func appViewActors(ctx context.Context, view *xrpc.Client, post, collection stri
 	return actors, err
 }
 
-func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Client, constellation string, now func() time.Time) error {
-	post, list := scan.post, scan.list
-	partition := api.inventories.request(list)
-	defer partition.close()
+func (scan *postScan) discover(ctx context.Context, api *ownerSession, view *xrpc.Client, constellation string, now func() time.Time) (map[string]bool, map[string]bool, error) {
 	members := map[string]bool{}
 	var discoveryErr error
 	collections := [...]string{likeCollection, repostCollection}
 	for _, collection := range collections {
-		actors, err := appViewActors(ctx, view, post, collection)
+		actors, err := appViewActors(ctx, view, scan.post, collection)
 		if err == nil {
 			maps.Copy(members, actors)
 		} else {
@@ -223,6 +220,14 @@ func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Cl
 		maps.Copy(uncertain, deferred)
 		discoveryErr = errors.Join(discoveryErr, err)
 	}
+	return members, uncertain, discoveryErr
+}
+
+func (scan *postScan) sync(ctx context.Context, api *ownerSession, view *xrpc.Client, constellation string, now func() time.Time) error {
+	post, list := scan.post, scan.list
+	partition := api.inventories.request(list)
+	defer partition.close()
+	members, uncertain, discoveryErr := scan.discover(ctx, api, view, constellation, now)
 	items, err := partition.read(ctx, api.reader(ctx))
 	if err != nil {
 		scan.quietPasses = 0
@@ -463,6 +468,7 @@ type Config struct {
 	palustre.Config
 	AppView, Post, Constellation, MetricsAddress, HealthAddress string
 	Posts                                                       []string
+	PostGroups                                                  []PostGroup
 	RescanInterval                                              time.Duration
 	MaxRescanInterval                                           time.Duration
 }
@@ -478,8 +484,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Post != "" {
 		inputs = append(inputs, cfg.Post)
 	}
-	if len(inputs) == 0 {
-		return fmt.Errorf("at least one post is required")
+	if len(inputs) == 0 && len(cfg.PostGroups) == 0 {
+		return fmt.Errorf("at least one post or post group is required")
 	}
 	uris := make([]syntax.ATURI, 0, len(inputs))
 	for _, input := range inputs {
@@ -489,7 +495,10 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		uris = append(uris, uri)
 	}
-	var err error
+	groups, err := ParsePostGroups(cfg.PostGroups)
+	if err != nil {
+		return err
+	}
 	for _, base := range []*string{&cfg.AppView, &cfg.Slingshot, &cfg.Constellation} {
 		*base, err = palustre.NormalizePDS(*base)
 		if err != nil {
@@ -526,6 +535,9 @@ func Run(ctx context.Context, cfg Config) error {
 	for _, uri := range uris {
 		workers.Go(func() { maintainPost(ctx, owner, view, cfg, ownerDID, uri, &claimed) })
 	}
+	for _, group := range groups {
+		workers.Go(func() { maintainPostGroup(ctx, owner, view, cfg, ownerDID, group) })
+	}
 	health.Ready()
 	workers.Wait()
 	return nil
@@ -544,6 +556,7 @@ type EmbeddedConfig struct {
 	AppView           string
 	Constellation     string
 	Posts             []string
+	PostGroups        []PostGroup
 	RescanInterval    time.Duration
 	MaxRescanInterval time.Duration
 }
@@ -569,10 +582,14 @@ func RunEmbedded(ctx context.Context, cfg EmbeddedConfig) error {
 	if cfg.RescanInterval <= 0 {
 		cfg.RescanInterval = 5 * time.Minute
 	}
-	if len(cfg.Posts) == 0 {
+	if len(cfg.Posts) == 0 && len(cfg.PostGroups) == 0 {
 		return nil
 	}
 	uris, err := ParsePosts(cfg.Posts)
+	if err != nil {
+		return err
+	}
+	groups, err := ParsePostGroups(cfg.PostGroups)
 	if err != nil {
 		return err
 	}
@@ -604,6 +621,9 @@ func RunEmbedded(ctx context.Context, cfg EmbeddedConfig) error {
 	var workers sync.WaitGroup
 	for _, uri := range uris {
 		workers.Go(func() { maintainPost(ctx, owner, view, runCfg, ownerDID, uri, &claimed) })
+	}
+	for _, group := range groups {
+		workers.Go(func() { maintainPostGroup(ctx, owner, view, runCfg, ownerDID, group) })
 	}
 	workers.Wait()
 	return nil

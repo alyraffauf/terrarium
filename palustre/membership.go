@@ -64,6 +64,12 @@ func (api *Session) EnsurePostList(ctx context.Context, listURI, post string) er
 	return api.ensureList(ctx, listURI, postPrefix+link, listIdentity{post: post})
 }
 
+// EnsurePostGroupList creates or adopts a shared Cordata post moderation list,
+// including an existing single-post Cordata list promoted to a grouped list.
+func (api *Session) EnsurePostGroupList(ctx context.Context, listURI string) error {
+	return api.ensureList(ctx, listURI, postGroupDescription, listIdentity{isPreviousDescription: isPostListDescription})
+}
+
 // EnsureClusterList also recognizes old managed descriptions when the local history is unavailable.
 func (api *Session) EnsureClusterList(ctx context.Context, listURI, description string, isClusterDescription func(string) bool, previousNames ...string) error {
 	return api.ensureList(ctx, listURI, description, listIdentity{previousNames: previousNames, isPreviousDescription: isClusterDescription})

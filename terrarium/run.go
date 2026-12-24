@@ -244,7 +244,7 @@ func Run(ctx context.Context, cfg Config) error {
 		})
 	}
 
-	if len(cfg.Posts) > 0 {
+	if len(cfg.Posts) > 0 || len(cfg.PostLists) > 0 {
 		wg.Go(func() {
 			err := cordata.RunEmbedded(ctx, cordata.EmbeddedConfig{
 				Session:           api,
@@ -254,6 +254,7 @@ func Run(ctx context.Context, cfg Config) error {
 				AppView:           cfg.AppView,
 				Constellation:     cfg.Constellation,
 				Posts:             cfg.Posts,
+				PostGroups:        postGroupsFromMap(cfg.PostLists),
 				RescanInterval:    cfg.PostRescanInterval,
 				MaxRescanInterval: cfg.MaxPostInterval,
 				Pause:             svc.ownerWake.pause,

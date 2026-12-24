@@ -288,3 +288,33 @@ func TestClusterValuesAgreeWithDaemon(t *testing.T) {
 		}
 	}
 }
+
+func TestTerrariumPostListsRenderAndValidate(t *testing.T) {
+	postLists := map[string]any{
+		"reactions": map[string]any{
+			"list":  "at://did:example:owner/app.bsky.graph.list/255rssuvqxgdi",
+			"posts": []string{"at://did:example:a/app.bsky.feed.post/1", "at://did:example:b/app.bsky.feed.post/2"},
+		},
+	}
+	docs, err := render(t, "terrarium", map[string]any{
+		"identifier":     "owner.example",
+		"existingSecret": "secret",
+		"postLists":      postLists,
+	})
+	if err != nil {
+		t.Fatalf("render terrarium with postLists: %v", err)
+	}
+	raw, _ := json.Marshal(postLists)
+	args := docs["Deployment"].Spec.Template.Spec.Containers[0].Args
+	if !slices.Contains(args, "--post-lists="+string(raw)) {
+		t.Fatalf("missing --post-lists flag: %v", args)
+	}
+
+	if _, err := render(t, "terrarium", map[string]any{
+		"identifier":     "owner.example",
+		"existingSecret": "secret",
+		"postLists":      map[string]any{"reactions": map[string]any{"posts": []string{}}},
+	}); err == nil {
+		t.Fatal("expected schema error for empty postLists.reactions.posts")
+	}
+}

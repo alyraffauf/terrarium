@@ -42,6 +42,12 @@ type CapensisTarget struct {
 	ListURI string `json:"list,omitempty"`
 }
 
+// PostListConfig configures one shared Cordata moderation list fed by multiple posts.
+type PostListConfig struct {
+	Posts   []string `json:"posts"`
+	ListURI string   `json:"list,omitempty"`
+}
+
 // Config configures the unified Terrarium process. Any subset of Capensis
 // PDSes, Helix accounts, Trifolium clusters, and Cordata posts may be enabled.
 type Config struct {
@@ -59,10 +65,11 @@ type Config struct {
 	ReadObserverURL  string `json:"read_observer_url,omitempty"`
 
 	// Targets across all four subsystems.
-	PDSes    []CapensisTarget         `json:"pdses,omitempty"`
-	Helix    []HelixTarget            `json:"helix,omitempty"`
-	Clusters map[string]ClusterConfig `json:"clusters,omitempty"`
-	Posts    []string                 `json:"posts,omitempty"`
+	PDSes     []CapensisTarget          `json:"pdses,omitempty"`
+	Helix     []HelixTarget             `json:"helix,omitempty"`
+	Clusters  map[string]ClusterConfig  `json:"clusters,omitempty"`
+	Posts     []string                  `json:"posts,omitempty"`
+	PostLists map[string]PostListConfig `json:"post_lists,omitempty"`
 
 	// Scheduling and concurrency bounds.
 	WriteInterval       time.Duration `json:"write_interval,omitempty"`
@@ -230,6 +237,43 @@ func ParseClusters(rawJSON, accounts string, threshold int) (map[string]ClusterC
 	return configs, nil
 }
 
+// ParsePostLists parses a JSON map of grouped Cordata post lists.
+func ParsePostLists(rawJSON string) (map[string]PostListConfig, error) {
+	configs := map[string]PostListConfig{}
+	if strings.TrimSpace(rawJSON) == "" {
+		return configs, nil
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &configs); err != nil {
+		return nil, fmt.Errorf("parse post-lists: %w", err)
+	}
+	if configs == nil {
+		return nil, fmt.Errorf("post-lists must be a JSON object")
+	}
+	groups := postGroupsFromMap(configs)
+	if _, err := cordata.ParsePostGroups(groups); err != nil {
+		return nil, err
+	}
+	return configs, nil
+}
+
+func postGroupsFromMap(configs map[string]PostListConfig) []cordata.PostGroup {
+	ids := make([]string, 0, len(configs))
+	for id := range configs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	groups := make([]cordata.PostGroup, 0, len(ids))
+	for _, id := range ids {
+		group := configs[id]
+		groups = append(groups, cordata.PostGroup{
+			ID:      id,
+			Posts:   slices.Clone(group.Posts),
+			ListURI: strings.TrimSpace(group.ListURI),
+		})
+	}
+	return groups
+}
+
 func normalizeActor(raw string) (string, error) {
 	actor := strings.TrimPrefix(strings.TrimSpace(raw), "@")
 	if actor == "" {
@@ -257,7 +301,7 @@ func (cfg *Config) normalize() error {
 	if cfg.Identifier == "" || cfg.Password == "" {
 		return fmt.Errorf("identifier and app-password are required")
 	}
-	if len(cfg.PDSes) == 0 && len(cfg.Helix) == 0 && len(cfg.Clusters) == 0 && len(cfg.Posts) == 0 {
+	if len(cfg.PDSes) == 0 && len(cfg.Helix) == 0 && len(cfg.Clusters) == 0 && len(cfg.Posts) == 0 && len(cfg.PostLists) == 0 {
 		return fmt.Errorf("configure at least one PDS, Helix account, Trifolium cluster, or Cordata post")
 	}
 	if cfg.Slingshot == "" {
@@ -383,6 +427,11 @@ func (cfg *Config) normalize() error {
 	}
 	if len(cfg.Posts) > 0 {
 		if _, err := cordata.ParsePosts(cfg.Posts); err != nil {
+			return err
+		}
+	}
+	if len(cfg.PostLists) > 0 {
+		if _, err := cordata.ParsePostGroups(postGroupsFromMap(cfg.PostLists)); err != nil {
 			return err
 		}
 	}
