@@ -229,3 +229,119 @@ func (w *wakeBroadcaster) pause(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 }
+
+// publishTracker coalesces database changes per managed list so publishLoop
+// sleeps while idle and only re-queries lists whose inputs actually changed.
+// Callers must capture a dirty snapshot before reading SQLite and only call
+// markClean with that generation after both removal and addition queries report
+// no work; writers must call mark* strictly after committing to SQLite.
+type publishTracker struct {
+	mu     sync.Mutex
+	allIDs []string
+	dirty  map[string]uint64
+	clean  map[string]uint64
+	ch     chan struct{}
+}
+
+func (p *publishTracker) init(listIDs []string) {
+	p.mu.Lock()
+	p.allIDs = append([]string(nil), listIDs...)
+	p.dirty = make(map[string]uint64, len(listIDs))
+	p.clean = make(map[string]uint64, len(listIDs))
+	for _, id := range listIDs {
+		p.dirty[id] = 1
+	}
+	p.wakeLocked()
+	p.mu.Unlock()
+}
+
+func (p *publishTracker) wakeLocked() {
+	if p.ch != nil {
+		close(p.ch)
+		p.ch = make(chan struct{})
+	}
+}
+
+func (p *publishTracker) markAll() {
+	p.mu.Lock()
+	if len(p.allIDs) > 0 {
+		for _, id := range p.allIDs {
+			p.dirty[id]++
+		}
+		p.wakeLocked()
+	}
+	p.mu.Unlock()
+}
+
+func (p *publishTracker) markLists(ids ...string) {
+	if len(ids) == 0 {
+		return
+	}
+	p.mu.Lock()
+	changed := false
+	for _, id := range ids {
+		if _, ok := p.dirty[id]; ok {
+			p.dirty[id]++
+			changed = true
+		}
+	}
+	if changed {
+		p.wakeLocked()
+	}
+	p.mu.Unlock()
+}
+
+func (p *publishTracker) dirtySnapshot() map[string]uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out map[string]uint64
+	for _, id := range p.allIDs {
+		if g := p.dirty[id]; g != p.clean[id] {
+			if out == nil {
+				out = make(map[string]uint64, len(p.allIDs))
+			}
+			out[id] = g
+		}
+	}
+	return out
+}
+
+func (p *publishTracker) markClean(id string, generation uint64) {
+	p.mu.Lock()
+	if p.dirty[id] == generation {
+		p.clean[id] = generation
+	}
+	p.mu.Unlock()
+}
+
+func (p *publishTracker) wait(ctx context.Context, timeout time.Duration) bool {
+	p.mu.Lock()
+	for _, id := range p.allIDs {
+		if p.dirty[id] != p.clean[id] {
+			p.mu.Unlock()
+			return ctx.Err() == nil
+		}
+	}
+	if timeout <= 0 {
+		p.mu.Unlock()
+		return ctx.Err() == nil
+	}
+	if p.ch == nil {
+		p.ch = make(chan struct{})
+	}
+	ch := p.ch
+	p.mu.Unlock()
+
+	resume := palustre.HealthWait(ctx)
+	defer resume()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-ch:
+		return true
+	case <-timer.C:
+		return true
+	}
+}

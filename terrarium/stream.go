@@ -179,6 +179,7 @@ func (a *Service) ingestBatch(ctx context.Context, events []palustre.Event) erro
 	}
 	recoveryScheduled := false
 	ownerTouched := false
+	dirtyTargets := map[string]bool{}
 	err := a.transaction(ctx, func(tx *sql.Tx) error {
 		var initialSeq int64
 		if err := tx.QueryRow("SELECT coalesce((SELECT seq FROM cursor WHERE endpoint=?),0)", a.stream).Scan(&initialSeq); err != nil {
@@ -210,7 +211,7 @@ func (a *Service) ingestBatch(ctx context.Context, events []palustre.Event) erro
 					return err
 				}
 			case event.Kind == "commit" && p.Collection == followCollection:
-				if err := a.applyFollowEvent(tx, event); err != nil {
+				if err := a.applyFollowEvent(tx, event, dirtyTargets); err != nil {
 					return err
 				}
 			case event.Kind == "sync":
@@ -263,6 +264,11 @@ ON CONFLICT(id) DO UPDATE SET cursor_us=CASE WHEN ?=0 THEN excluded.cursor_us EL
 		}
 		if ownerTouched {
 			a.ownerWake.notify()
+			a.markAllPublishDirty()
+		} else {
+			for target := range dirtyTargets {
+				a.markTargetPublishDirty(target)
+			}
 		}
 	}
 	return err
@@ -306,7 +312,7 @@ func (a *Service) recoverFollowEvent(tx *sql.Tx, event palustre.Event) error {
 	return err
 }
 
-func (a *Service) applyFollowEvent(tx *sql.Tx, event palustre.Event) error {
+func (a *Service) applyFollowEvent(tx *sql.Tx, event palustre.Event, dirtyTargets map[string]bool) error {
 	p := event.Payload
 	if p.Operation == "create" && !a.followTargets[event.FollowSubject] && p.Did != a.owner {
 		var tracked bool
@@ -320,12 +326,23 @@ OR EXISTS(SELECT 1 FROM scans WHERE did=?1)`, p.Did, p.Rkey).Scan(&tracked)
 	if _, err := tx.Exec("DELETE FROM hints WHERE did=? AND rkey=?", p.Did, p.Rkey); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM edges WHERE actor=? AND rkey=?", p.Did, p.Rkey); err != nil {
+	var removedTarget string
+	if err := tx.QueryRow("DELETE FROM edges WHERE actor=? AND rkey=? RETURNING target", p.Did, p.Rkey).Scan(&removedTarget); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	var insertedTarget string
 	if p.Operation != "delete" && (a.followTargets[event.FollowSubject] || p.Did == a.owner) {
 		if _, err := tx.Exec("INSERT INTO edges VALUES(?,?,?)", p.Did, p.Rkey, event.FollowSubject); err != nil {
 			return err
+		}
+		insertedTarget = event.FollowSubject
+	}
+	if removedTarget != insertedTarget {
+		if removedTarget != "" {
+			dirtyTargets[removedTarget] = true
+		}
+		if insertedTarget != "" {
+			dirtyTargets[insertedTarget] = true
 		}
 	}
 	_, err := tx.Exec("UPDATE scans SET version=version+1,attempts=0,due=0 WHERE did=?", p.Did)

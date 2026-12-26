@@ -31,19 +31,19 @@ type fakeListRecord struct {
 type fakeNetwork struct {
 	mu           sync.Mutex
 	ownerDID     string
-	follows      map[string]map[string]string            // actor -> rkey -> target
-	lists        map[string]fakeListRecord               // listURI -> record
-	listItems    map[string]map[string]string            // listURI -> rkey -> subject
-	pdsRepos     map[string][]fakePDSRepo                // pds -> repos
-	actorPDS     map[string]string                       // did -> pds (defaults to srv.URL)
-	unresolvable map[string]bool                         // dids whose Slingshot lookup fails
-	failList     string                                  // optional listURI whose createRecord fails
-	failPDSPage  bool                                    // fail page 2 of listRepos
-	getRecCalls  atomic.Int64                            // actor getRecord count (excluding owner list checks)
-	listRecCalls atomic.Int64                            // actor listRecords count (excluding owner)
-	listRepoPage atomic.Int64                            // listRepos page count
-	writeOps     atomic.Int64                            // createRecord + deleteRecord on listitems
-	writeOrder   []string                                // recorded "add:<list>:<did>" or "del:<list>:<did>"
+	follows      map[string]map[string]string // actor -> rkey -> target
+	lists        map[string]fakeListRecord    // listURI -> record
+	listItems    map[string]map[string]string // listURI -> rkey -> subject
+	pdsRepos     map[string][]fakePDSRepo     // pds -> repos
+	actorPDS     map[string]string            // did -> pds (defaults to srv.URL)
+	unresolvable map[string]bool              // dids whose Slingshot lookup fails
+	failList     string                       // optional listURI whose createRecord fails
+	failPDSPage  bool                         // fail page 2 of listRepos
+	getRecCalls  atomic.Int64                 // actor getRecord count (excluding owner list checks)
+	listRecCalls atomic.Int64                 // actor listRecords count (excluding owner)
+	listRepoPage atomic.Int64                 // listRepos page count
+	writeOps     atomic.Int64                 // createRecord + deleteRecord on listitems
+	writeOrder   []string                     // recorded "add:<list>:<did>" or "del:<list>:<did>"
 	srv          *httptest.Server
 }
 

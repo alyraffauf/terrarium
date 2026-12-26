@@ -384,7 +384,9 @@ func (a *Service) verifyPDSCheck(ctx context.Context, pdses []string) error {
 		a.api.VerificationRecovered.Add(1)
 	}
 	pdsChecksCompleted.Inc()
-	return a.transaction(ctx, func(tx *sql.Tx) error {
+	dirtyPDSes := map[string]bool{}
+	dirtyClusters := map[string]bool{}
+	err = a.transaction(ctx, func(tx *sql.Tx) error {
 		var current int64
 		if err := tx.QueryRow("SELECT version FROM pds_checks WHERE did=?", j.did).Scan(&current); err != nil {
 			return err
@@ -393,20 +395,39 @@ func (a *Service) verifyPDSCheck(ctx context.Context, pdses []string) error {
 			return nil
 		}
 		for pds, member := range belongs {
+			var res sql.Result
+			var err error
 			if member {
-				if _, err := tx.Exec("INSERT OR IGNORE INTO pds_members(pds,did) VALUES(?,?)", pds, j.did); err != nil {
-					return err
-				}
+				res, err = tx.Exec("INSERT OR IGNORE INTO pds_members(pds,did) VALUES(?,?)", pds, j.did)
 			} else {
-				if _, err := tx.Exec("DELETE FROM pds_members WHERE pds=? AND did=?", pds, j.did); err != nil {
-					return err
-				}
+				res, err = tx.Exec("DELETE FROM pds_members WHERE pds=? AND did=?", pds, j.did)
+			}
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				dirtyPDSes[pds] = true
 			}
 		}
-		if _, err := tx.Exec("DELETE FROM audit_wait WHERE did=? AND cluster LIKE 'capensis:%'", j.did); err != nil {
+		clearedAudit, err := queryStringSet(tx, "DELETE FROM audit_wait WHERE did=? AND cluster LIKE 'capensis:%' RETURNING cluster", j.did)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec("DELETE FROM pds_checks WHERE did=?", j.did)
+		for cluster := range clearedAudit {
+			dirtyClusters[cluster] = true
+		}
+		_, err = tx.Exec("DELETE FROM pds_checks WHERE did=?", j.did)
 		return err
 	})
+	if err == nil {
+		for pds := range dirtyPDSes {
+			a.markPDSPublishDirty(pds)
+		}
+		for cluster := range dirtyClusters {
+			a.markClusterPublishDirty(cluster)
+		}
+	}
+	return err
 }

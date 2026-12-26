@@ -34,12 +34,15 @@ type Service struct {
 	appView       string
 	http          *http.Client
 
-	followTargets map[string]bool
-	pdsTargets    map[string]bool
+	followTargets  map[string]bool
+	pdsTargets     map[string]bool
+	targetClusters map[string][]string
+	pdsClusters    map[string][]string
 
 	wakeBackfill chan struct{}
 	wakePDSScan  chan struct{}
 	ownerWake    wakeBroadcaster
+	publish      publishTracker
 
 	hostMu    sync.Mutex
 	hostReads map[string]int
@@ -199,7 +202,14 @@ func Run(ctx context.Context, cfg Config) error {
 		if len(followTargetList) == 0 {
 			return
 		}
-		followers.RefreshBlocks(ctx, db, &xrpc.Client{Host: cfg.Constellation, Client: httpClient}, followTargetList, nil)
+		blocksChanged := false
+		followers.RefreshBlocks(ctx, db, &xrpc.Client{Host: cfg.Constellation, Client: httpClient}, followTargetList, func(context.Context, *sql.Tx, string) error {
+			blocksChanged = true
+			return nil
+		})
+		if blocksChanged {
+			svc.markAllPublishDirty()
+		}
 	}
 	refreshBlocks(ctx)
 

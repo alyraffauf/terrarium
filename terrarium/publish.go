@@ -185,6 +185,22 @@ SELECT cluster,did FROM published WHERE cluster=? EXCEPT SELECT cluster,did FROM
 	})
 }
 
+func (a *Service) markAllPublishDirty() {
+	a.publish.markAll()
+}
+
+func (a *Service) markTargetPublishDirty(target string) {
+	a.publish.markLists(a.targetClusters[target]...)
+}
+
+func (a *Service) markPDSPublishDirty(pds string) {
+	a.publish.markLists(a.pdsClusters[pds]...)
+}
+
+func (a *Service) markClusterPublishDirty(clusterID string) {
+	a.publish.markLists(clusterID)
+}
+
 func (l *managedList) nextDueChange(ctx context.Context, include bool) (did string, err error) {
 	if l.kind == kindCapensis {
 		query := nextCapensisRemove
@@ -306,17 +322,30 @@ EXISTS(SELECT 1 FROM scans WHERE did=?2)`, did, l.svc.owner, l.id, l.threshold, 
 // 1. First, drain any due removal (owner exclusion, unfollow, block, PDS departure) from any list.
 // 2. Only when no list has a due removal, publish one addition in round-robin order.
 func (a *Service) publishStep(ctx context.Context, lists []*managedList, rrCursor *int) (didWork bool) {
+	didWork, _ = a.publishLists(ctx, lists, rrCursor, nil)
+	return didWork
+}
+
+func (a *Service) publishLists(ctx context.Context, lists []*managedList, rrCursor *int, dirty map[string]uint64) (didWork, hadError bool) {
 	if len(lists) == 0 {
-		return false
+		return false, false
 	}
-	// Pass 1: Global priority for removals across every list.
+	failed := make(map[string]bool)
+	// Pass 1: Global priority for removals across every eligible list.
 	for _, l := range lists {
+		if dirty != nil {
+			if _, ok := dirty[l.id]; !ok {
+				continue
+			}
+		}
 		err := l.publishOne(ctx, false)
 		if err == nil {
-			return true
+			return true, false
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			slog.Warn("list removal failed", "list", l.id, "kind", l.kind, "error", err)
+			failed[l.id] = true
+			hadError = true
 		}
 	}
 	// Pass 2: Round-robin additions across lists so one large list never starves others.
@@ -325,16 +354,101 @@ func (a *Service) publishStep(ctx context.Context, lists []*managedList, rrCurso
 	for offset := 0; offset < n; offset++ {
 		idx := (start + offset) % n
 		l := lists[idx]
+		if dirty != nil {
+			if _, ok := dirty[l.id]; !ok {
+				continue
+			}
+		}
 		err := l.publishOne(ctx, true)
 		if err == nil {
 			*rrCursor = (idx + 1) % n
-			return true
+			return true, false
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			slog.Warn("list reconciliation failed", "list", l.id, "kind", l.kind, "error", err)
+			failed[l.id] = true
+			hadError = true
 		}
 	}
-	return false
+	if dirty != nil {
+		for _, l := range lists {
+			gen, ok := dirty[l.id]
+			if !ok {
+				continue
+			}
+			// If ensureMetadata failed, l.nextDescription was backed off so the
+			// loop will re-dirty this list when the metadata retry window expires.
+			if !failed[l.id] || !l.listValidated {
+				a.publish.markClean(l.id, gen)
+			}
+		}
+	}
+	return false, hadError
+}
+
+func (a *Service) markDueMetadataAndRetries(ctx context.Context, lists []*managedList, now time.Time, lastRetryUnix *int64) {
+	for _, l := range lists {
+		if !now.Before(l.nextDescription) {
+			a.markClusterPublishDirty(l.id)
+		}
+	}
+	nowUnix := now.Unix()
+	if nowUnix <= *lastRetryUnix {
+		return
+	}
+	rows, err := a.reader().QueryContext(ctx, "SELECT DISTINCT cluster FROM retries WHERE due>? AND due<=?", *lastRetryUnix, nowUnix)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("check due publish retries", "error", err)
+		}
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cluster string
+		if err := rows.Scan(&cluster); err != nil {
+			return
+		}
+		a.markClusterPublishDirty(cluster)
+	}
+	if rows.Err() == nil {
+		*lastRetryUnix = nowUnix
+	}
+}
+
+func (a *Service) publishDirtyStep(ctx context.Context, lists []*managedList, rrCursor *int, lastRetryUnix *int64) (didWork, hadError bool) {
+	a.markDueMetadataAndRetries(ctx, lists, time.Now(), lastRetryUnix)
+	dirty := a.publish.dirtySnapshot()
+	if len(dirty) == 0 {
+		return false, false
+	}
+	return a.publishLists(ctx, lists, rrCursor, dirty)
+}
+
+func (a *Service) nextPublishWait(ctx context.Context, lists []*managedList, now, nextAudit time.Time, lastRetryUnix int64) time.Duration {
+	const maxIdleWait = time.Minute
+	wait := maxIdleWait
+	clamp := func(until time.Time) {
+		if until.IsZero() {
+			return
+		}
+		d := until.Sub(now)
+		if d < wait {
+			wait = d
+		}
+	}
+	clamp(nextAudit)
+	for _, l := range lists {
+		clamp(l.nextDescription)
+	}
+	var nextRetry sql.NullInt64
+	if err := a.reader().QueryRowContext(ctx, "SELECT min(due) FROM retries WHERE due>?", lastRetryUnix).Scan(&nextRetry); err == nil && nextRetry.Valid {
+		clamp(time.Unix(nextRetry.Int64, 0))
+	}
+	if wait < 0 {
+		return 0
+	}
+	return wait
 }
 
 func (a *Service) publishLoop(ctx context.Context, lists []*managedList) {
@@ -343,6 +457,7 @@ func (a *Service) publishLoop(ctx context.Context, lists []*managedList) {
 	}
 	var nextAudit time.Time
 	var auditDelay time.Duration
+	lastRetryUnix := time.Now().Unix()
 	rrCursor := 0
 	for ctx.Err() == nil {
 		palustre.HealthProgress(ctx)
@@ -354,11 +469,19 @@ func (a *Service) publishLoop(ctx context.Context, lists []*managedList) {
 			} else {
 				auditDelay = 0
 				nextAudit = time.Now().Add(a.rescanInterval)
+				a.markAllPublishDirty()
 			}
 		}
-		if !a.publishStep(ctx, lists, &rrCursor) {
-			palustre.Pause(ctx, time.Second)
+		didWork, hadError := a.publishDirtyStep(ctx, lists, &rrCursor, &lastRetryUnix)
+		if didWork {
+			continue
 		}
+		if hadError {
+			palustre.Pause(ctx, time.Second)
+			continue
+		}
+		wait := a.nextPublishWait(ctx, lists, time.Now(), nextAudit, lastRetryUnix)
+		a.publish.wait(ctx, wait)
 	}
 }
 

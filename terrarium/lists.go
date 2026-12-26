@@ -296,8 +296,25 @@ func (a *Service) setupLists(ctx context.Context, cfg Config) ([]*managedList, e
 	if err != nil {
 		return nil, err
 	}
+	targetClusters := make(map[string][]string, len(followTargets))
+	for id, targetSet := range groups {
+		for target := range targetSet {
+			targetClusters[target] = append(targetClusters[target], id)
+		}
+	}
+	pdsClusters := make(map[string][]string, len(pdsTargets))
+	listIDs := make([]string, 0, len(lists))
+	for _, l := range lists {
+		listIDs = append(listIDs, l.id)
+		if l.kind == kindCapensis {
+			pdsClusters[l.targetPDS] = append(pdsClusters[l.targetPDS], l.id)
+		}
+	}
 	a.followTargets = followTargets
 	a.pdsTargets = pdsTargets
+	a.targetClusters = targetClusters
+	a.pdsClusters = pdsClusters
+	a.publish.init(listIDs)
 	return lists, nil
 }
 

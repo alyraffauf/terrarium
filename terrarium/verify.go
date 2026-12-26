@@ -262,12 +262,25 @@ func (a *Service) checkHint(ctx context.Context, c *xrpc.Client, j verifyJob) er
 }
 
 func (a *Service) finishHint(ctx context.Context, j verifyJob, matches bool) error {
-	return a.transaction(ctx, func(tx *sql.Tx) error {
+	edgeChanged := false
+	prevTarget := ""
+	err := a.transaction(ctx, func(tx *sql.Tx) error {
 		var current bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM hints WHERE id=?)", j.id).Scan(&current); err != nil || !current {
 			return err
 		}
 		if matches {
+			var existing string
+			err := tx.QueryRow("SELECT target FROM edges WHERE actor=? AND rkey=?", j.did, j.key).Scan(&existing)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if errors.Is(err, sql.ErrNoRows) || existing != j.target {
+				edgeChanged = true
+				if existing != "" && existing != j.target {
+					prevTarget = existing
+				}
+			}
 			if _, err := tx.Exec("INSERT OR REPLACE INTO edges VALUES(?,?,?)", j.did, j.key, j.target); err != nil {
 				return err
 			}
@@ -278,8 +291,14 @@ func (a *Service) finishHint(ctx context.Context, j verifyJob, matches bool) err
 				return err
 			}
 		} else {
-			if _, err := tx.Exec("DELETE FROM edges WHERE actor=? AND rkey=? AND target=?", j.did, j.key, j.target); err != nil {
+			res, err := tx.Exec("DELETE FROM edges WHERE actor=? AND rkey=? AND target=?", j.did, j.key, j.target)
+			if err != nil {
 				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				edgeChanged = true
 			}
 			if _, err := tx.Exec("DELETE FROM staged WHERE actor=? AND rkey=? AND target=?", j.did, j.key, j.target); err != nil {
 				return err
@@ -288,6 +307,17 @@ func (a *Service) finishHint(ctx context.Context, j verifyJob, matches bool) err
 		_, err := tx.Exec("DELETE FROM hints WHERE id=?", j.id)
 		return err
 	})
+	if err == nil && edgeChanged {
+		if j.did == a.owner {
+			a.markAllPublishDirty()
+		} else {
+			a.markTargetPublishDirty(j.target)
+			if prevTarget != "" {
+				a.markTargetPublishDirty(prevTarget)
+			}
+		}
+	}
+	return err
 }
 
 func (a *Service) scanPage(ctx context.Context, c *xrpc.Client, j verifyJob) error {
@@ -330,6 +360,8 @@ func (a *Service) scanPage(ctx context.Context, c *xrpc.Client, j verifyJob) err
 func (a *Service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor string, records map[string]string) error {
 	accepted := false
 	completed := false
+	dirtyTargets := map[string]bool{}
+	dirtyClusters := map[string]bool{}
 	err := a.transaction(ctx, func(tx *sql.Tx) error {
 		var current int64
 		if err := tx.QueryRow("SELECT version FROM scans WHERE did=?", j.did).Scan(&current); err != nil {
@@ -367,6 +399,17 @@ func (a *Service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 			}
 		}
 		for key, target := range records {
+			var existing string
+			err := tx.QueryRow("SELECT target FROM edges WHERE actor=? AND rkey=?", j.did, key).Scan(&existing)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if errors.Is(err, sql.ErrNoRows) {
+				dirtyTargets[target] = true
+			} else if existing != target {
+				dirtyTargets[existing] = true
+				dirtyTargets[target] = true
+			}
 			if _, err := tx.Exec("INSERT OR REPLACE INTO edges VALUES(?,?,?)", j.did, key, target); err != nil {
 				return err
 			}
@@ -385,8 +428,23 @@ func (a *Service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 			_, err := tx.Exec("UPDATE scans SET continuation=1,queued=unixepoch(),attempts=0,due=unixepoch() WHERE did=?", j.did)
 			return err
 		}
-		if _, err := tx.Exec("DELETE FROM edges WHERE actor=? AND target NOT IN (SELECT target FROM partial_targets WHERE did=?)", j.did, j.did); err != nil {
+		oldTargets, err := queryStringSet(tx, "DELETE FROM edges WHERE actor=? AND target NOT IN (SELECT target FROM partial_targets WHERE did=?) RETURNING target", j.did, j.did)
+		if err != nil {
 			return err
+		}
+		stagedTargets, err := queryStringSet(tx, "SELECT DISTINCT target FROM staged WHERE actor=?", j.did)
+		if err != nil {
+			return err
+		}
+		for target := range oldTargets {
+			if !stagedTargets[target] {
+				dirtyTargets[target] = true
+			}
+		}
+		for target := range stagedTargets {
+			if !oldTargets[target] {
+				dirtyTargets[target] = true
+			}
 		}
 		if _, err := tx.Exec("INSERT OR REPLACE INTO edges SELECT * FROM staged WHERE actor=?", j.did); err != nil {
 			return err
@@ -397,10 +455,14 @@ func (a *Service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 		if err := clearPages(tx, j.did); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("DELETE FROM audit_wait WHERE did=? AND cluster NOT LIKE 'capensis:%'", j.did); err != nil {
+		clearedAudit, err := queryStringSet(tx, "DELETE FROM audit_wait WHERE did=? AND cluster NOT LIKE 'capensis:%' RETURNING cluster", j.did)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec("DELETE FROM scans WHERE did=?", j.did)
+		for cluster := range clearedAudit {
+			dirtyClusters[cluster] = true
+		}
+		_, err = tx.Exec("DELETE FROM scans WHERE did=?", j.did)
 		completed = err == nil
 		return err
 	})
@@ -410,7 +472,36 @@ func (a *Service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 	if err == nil && completed {
 		a.api.FollowInventoriesCompleted.Add(1)
 	}
+	if err == nil {
+		if j.did == a.owner && (completed || len(dirtyTargets) > 0) {
+			a.markAllPublishDirty()
+		} else {
+			for target := range dirtyTargets {
+				a.markTargetPublishDirty(target)
+			}
+			for cluster := range dirtyClusters {
+				a.markClusterPublishDirty(cluster)
+			}
+		}
+	}
 	return err
+}
+
+func queryStringSet(tx *sql.Tx, query string, args ...any) (map[string]bool, error) {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		out[value] = true
+	}
+	return out, rows.Err()
 }
 
 func clearPages(tx *sql.Tx, did string) error {
