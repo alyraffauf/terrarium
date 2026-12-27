@@ -5,7 +5,7 @@ RUN go mod download
 COPY cmd/dashboard ./cmd/dashboard
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /dashboard ./cmd/dashboard
 
-FROM oven/bun:1.4.4 AS web
+FROM oven/bun:1.5.0 AS web
 WORKDIR /web
 COPY dashboard/web/package.json dashboard/web/bun.lock ./
 RUN bun install --frozen-lockfile
