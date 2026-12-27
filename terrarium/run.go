@@ -34,10 +34,12 @@ type Service struct {
 	appView       string
 	http          *http.Client
 
-	followTargets  map[string]bool
-	pdsTargets     map[string]bool
-	targetClusters map[string][]string
-	pdsClusters    map[string][]string
+	followTargets     map[string]bool
+	pdsTargets        map[string]bool
+	targetClusters    map[string][]string
+	pdsClusters       map[string][]string
+	outputList        string
+	analyticsClusters []analyticsCluster
 
 	wakeBackfill chan struct{}
 	wakePDSScan  chan struct{}
@@ -255,26 +257,30 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	if len(cfg.Posts) > 0 || len(cfg.PostLists) > 0 {
+		embedded := cordata.EmbeddedConfig{
+			Session:           api,
+			Health:            health,
+			Write:             svc.withOwnerWrite,
+			HostLimiter:       &svc.cordHosts,
+			AppView:           cfg.AppView,
+			Constellation:     cfg.Constellation,
+			Posts:             cfg.Posts,
+			PostGroups:        postGroupsFromMap(cfg.PostLists),
+			RescanInterval:    cfg.PostRescanInterval,
+			MaxRescanInterval: cfg.MaxPostInterval,
+			Pause:             svc.ownerWake.pause,
+			ReadOwnerFollows: func(ctx context.Context, client *xrpc.Client) (map[string]bool, error) {
+				if follows, ok, err := svc.ownerFollowSnapshot(ctx, svc.owner); err == nil && ok {
+					return follows, nil
+				}
+				return palustre.FetchFollows(ctx, client, svc.owner)
+			},
+		}
+		if cfg.OutputList != "" {
+			embedded.OnPostSync = svc.syncPostMembers
+		}
 		wg.Go(func() {
-			err := cordata.RunEmbedded(ctx, cordata.EmbeddedConfig{
-				Session:           api,
-				Health:            health,
-				Write:             svc.withOwnerWrite,
-				HostLimiter:       &svc.cordHosts,
-				AppView:           cfg.AppView,
-				Constellation:     cfg.Constellation,
-				Posts:             cfg.Posts,
-				PostGroups:        postGroupsFromMap(cfg.PostLists),
-				RescanInterval:    cfg.PostRescanInterval,
-				MaxRescanInterval: cfg.MaxPostInterval,
-				Pause:             svc.ownerWake.pause,
-				ReadOwnerFollows: func(ctx context.Context, client *xrpc.Client) (map[string]bool, error) {
-					if follows, ok, err := svc.ownerFollowSnapshot(ctx, svc.owner); err == nil && ok {
-						return follows, nil
-					}
-					return palustre.FetchFollows(ctx, client, svc.owner)
-				},
-			})
+			err := cordata.RunEmbedded(ctx, embedded)
 			if err != nil && ctx.Err() == nil {
 				slog.Error("cordata subsystem failed", "error", err)
 			}

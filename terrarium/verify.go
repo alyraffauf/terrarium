@@ -455,7 +455,10 @@ func (a *Service) savePage(ctx context.Context, j verifyJob, cursor, nextCursor 
 		if err := clearPages(tx, j.did); err != nil {
 			return err
 		}
-		clearedAudit, err := queryStringSet(tx, "DELETE FROM audit_wait WHERE did=? AND cluster NOT LIKE 'capensis:%' RETURNING cluster", j.did)
+		clearedAudit, err := queryStringSet(tx, `DELETE FROM audit_wait
+WHERE did=?1 AND cluster NOT LIKE 'capensis:%'
+  AND (cluster<>'unified' OR NOT EXISTS (SELECT 1 FROM pds_checks WHERE did=?1))
+RETURNING cluster`, j.did)
 		if err != nil {
 			return err
 		}

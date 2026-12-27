@@ -9,6 +9,7 @@
     "threshold": { "type": "integer", "minimum": 1 }
   },
   "properties": {
+    "outputList": { "type": "string", "pattern": "^(|at://did:[^/]+/app\\.bsky\\.graph\\.list/[^/]+)$" },
     "pds": { "$ref": "#/definitions/nonEmptyStrings" },
     "pdsLists": { "$ref": "#/definitions/nonEmptyStrings" },
     "helixAccounts": { "$ref": "#/definitions/nonEmptyStrings" },

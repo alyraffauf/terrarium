@@ -113,6 +113,9 @@ spec:
             - {{ printf "--max-post-rescan-interval=%s" (regexReplaceAll "^([0-9]+)$" (toString .Values.maxPostRescanInterval) "${1}s") | quote }}
             - {{ printf "--verification-page-burst=%v" .Values.verificationPageBurst | quote }}
             - {{ printf "--verification-workers=%v" .Values.verificationWorkers | quote }}
+            {{- with .Values.outputList }}
+            - {{ printf "--output-list=%v" . | quote }}
+            {{- end }}
             {{- range .Values.pds }}
             - {{ printf "--pds=%v" . | quote }}
             {{- end }}

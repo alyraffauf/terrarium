@@ -552,6 +552,7 @@ type EmbeddedConfig struct {
 	Write             func(context.Context, func() error) error
 	ReadOwnerFollows  func(context.Context, *xrpc.Client) (map[string]bool, error)
 	Pause             func(context.Context, time.Duration) bool
+	OnPostSync        func(ctx context.Context, postURI string, members, uncertain map[string]bool, complete bool) error
 	HostLimiter       *palustre.HostLimiter
 	AppView           string
 	Constellation     string
@@ -619,6 +620,17 @@ func RunEmbedded(ctx context.Context, cfg EmbeddedConfig) error {
 	}
 	var claimed sync.Map
 	var workers sync.WaitGroup
+	if cfg.OnPostSync != nil {
+		allURIs := slices.Clone(uris)
+		for _, group := range groups {
+			allURIs = append(allURIs, group.posts...)
+		}
+		for _, uri := range allURIs {
+			workers.Go(func() { maintainPostSink(ctx, owner, view, runCfg, uri, &claimed, cfg.OnPostSync) })
+		}
+		workers.Wait()
+		return nil
+	}
 	for _, uri := range uris {
 		workers.Go(func() { maintainPost(ctx, owner, view, runCfg, ownerDID, uri, &claimed) })
 	}
@@ -627,6 +639,63 @@ func RunEmbedded(ctx context.Context, cfg EmbeddedConfig) error {
 	}
 	workers.Wait()
 	return nil
+}
+
+func maintainPostSink(
+	ctx context.Context,
+	owner *ownerSession,
+	view *xrpc.Client,
+	cfg Config,
+	uri syntax.ATURI,
+	claimed *sync.Map,
+	onSync func(ctx context.Context, postURI string, members, uncertain map[string]bool, complete bool) error,
+) {
+	ctx, done := owner.health.Worker(ctx)
+	defer done()
+	scan := postScan{absentTTL: defaultAbsentBacklinkTTL}
+	var retryDelay time.Duration
+	for ctx.Err() == nil {
+		palustre.HealthProgress(ctx)
+		var err error
+		if scan.post == "" {
+			scan.post, err = resolvePost(ctx, owner.Session, uri)
+			if err == nil {
+				if _, already := claimed.LoadOrStore(scan.post, true); already {
+					return
+				}
+				slog.Info("tracking post reactions for unified list", "post", scan.post)
+			}
+		}
+		if err == nil {
+			members, uncertain, discoveryErr := scan.discover(ctx, owner, view, cfg.Constellation, time.Now)
+			complete := discoveryErr == nil
+			syncErr := onSync(ctx, scan.post, members, uncertain, complete)
+			err = errors.Join(syncErr, discoveryErr)
+			if err == nil && len(uncertain) == 0 {
+				if scan.hasLastMembers && maps.Equal(scan.lastMembers, members) {
+					scan.quietPasses++
+				} else {
+					scan.quietPasses = 0
+				}
+				scan.lastMembers = maps.Clone(members)
+				scan.hasLastMembers = true
+			} else {
+				scan.quietPasses = 0
+			}
+		}
+		delay := cfg.RescanInterval
+		if err != nil && ctx.Err() == nil {
+			slog.Error("post reaction sync failed", "post", uri, "error", err)
+			retryDelay = palustre.ScanRetryDelay(retryDelay, cfg.RescanInterval)
+			delay = retryDelay
+		} else {
+			retryDelay = 0
+			delay = quietPostDelay(cfg.RescanInterval, cfg.MaxRescanInterval, scan.quietPasses)
+		}
+		if !owner.pause(ctx, delay) {
+			break
+		}
+	}
 }
 
 func maintainPost(ctx context.Context, owner *ownerSession, view *xrpc.Client, cfg Config, ownerDID string, uri syntax.ATURI, claimed *sync.Map) {
