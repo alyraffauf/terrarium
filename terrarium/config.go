@@ -64,6 +64,11 @@ type Config struct {
 	AnalyticsAddress string `json:"analytics_address,omitempty"`
 	ReadObserverURL  string `json:"read_observer_url,omitempty"`
 
+	// Optional single output list URI. When set, all configured Capensis,
+	// Helix, Trifolium, and Cordata rules union into this moderation list
+	// while keeping backend clusters distinct for analytics and auditability.
+	OutputList string `json:"output_list,omitempty"`
+
 	// Targets across all four subsystems.
 	PDSes     []CapensisTarget          `json:"pdses,omitempty"`
 	Helix     []HelixTarget             `json:"helix,omitempty"`
@@ -303,6 +308,12 @@ func (cfg *Config) normalize() error {
 	}
 	if len(cfg.PDSes) == 0 && len(cfg.Helix) == 0 && len(cfg.Clusters) == 0 && len(cfg.Posts) == 0 && len(cfg.PostLists) == 0 {
 		return fmt.Errorf("configure at least one PDS, Helix account, Trifolium cluster, or Cordata post")
+	}
+	cfg.OutputList = strings.TrimSpace(cfg.OutputList)
+	if cfg.OutputList != "" {
+		if err := validateListURI(cfg.OutputList); err != nil {
+			return fmt.Errorf("output-list: %w", err)
+		}
 	}
 	if cfg.Slingshot == "" {
 		cfg.Slingshot = "https://slingshot.aly.town"

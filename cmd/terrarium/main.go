@@ -77,6 +77,7 @@ Flags override matching TERRARIUM_ environment variables (replace hyphens with u
 			applyString(&cfg.MetricsAddress, "metrics-address")
 			applyString(&cfg.AnalyticsAddress, "analytics-address")
 			applyString(&cfg.ReadObserverURL, "read-observer-url")
+			applyString(&cfg.OutputList, "output-list")
 
 			applyDuration := func(dst *time.Duration, key string) error {
 				if *dst != 0 && !cmd.Flags().Changed(key) && os.Getenv("TERRARIUM_"+strings.ToUpper(strings.ReplaceAll(key, "-", "_"))) == "" {
@@ -164,6 +165,7 @@ Flags override matching TERRARIUM_ environment variables (replace hyphens with u
 	flags.String("metrics-address", "", "Prometheus listen address, such as :9090 (disabled by default)")
 	flags.String("analytics-address", "", "Private HTTP listener for the Trifolium dashboard API (disabled by default)")
 	flags.String("read-observer-url", "", "Optional read-observer ingest URL")
+	flags.String("output-list", "", "Optional single moderation list AT URI uniting all configured rules while keeping backend clusters distinct")
 
 	flags.StringSlice("pds", nil, "Watched Capensis PDS URLs (repeatable or comma-separated)")
 	flags.StringSlice("pds-list", nil, "Bind a watched PDS to an existing list URI: PDS=at://...")

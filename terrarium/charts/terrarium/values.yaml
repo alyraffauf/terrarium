@@ -12,6 +12,7 @@ slingshot: https://slingshot.aly.town
 jetstream: wss://jetstream.waow.tech
 
 # Any combination of Capensis PDSes, Helix accounts, Trifolium clusters, and Cordata posts.
+outputList: ""
 pds: []
 pdsLists: []
 helixAccounts: []

@@ -70,6 +70,21 @@ func (api *Session) EnsurePostGroupList(ctx context.Context, listURI string) err
 	return api.ensureList(ctx, listURI, postGroupDescription, listIdentity{isPreviousDescription: isPostListDescription})
 }
 
+// EnsureUnifiedList creates or adopts a single combined moderation list fed by
+// multiple Terrarium rules (clusters, Helix, Capensis, and/or Cordata posts).
+func (api *Session) EnsureUnifiedList(ctx context.Context, listURI, description string, previousDescription func(string) bool, previousNames ...string) error {
+	matchPrevious := func(line string) bool {
+		if line == description || isPostListDescription(line) {
+			return true
+		}
+		return previousDescription != nil && previousDescription(line)
+	}
+	return api.ensureList(ctx, listURI, description, listIdentity{
+		previousNames:         previousNames,
+		isPreviousDescription: matchPrevious,
+	})
+}
+
 // EnsureClusterList also recognizes old managed descriptions when the local history is unavailable.
 func (api *Session) EnsureClusterList(ctx context.Context, listURI, description string, isClusterDescription func(string) bool, previousNames ...string) error {
 	return api.ensureList(ctx, listURI, description, listIdentity{previousNames: previousNames, isPreviousDescription: isClusterDescription})

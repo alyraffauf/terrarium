@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alyraffauf/terrarium/cordata"
 	"github.com/alyraffauf/terrarium/palustre"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
@@ -21,8 +22,11 @@ const (
 	kindTrifolium listKind = "trifolium"
 	kindHelix     listKind = "helix"
 	kindCapensis  listKind = "capensis"
+	kindUnified   listKind = "unified"
 )
 
+const unifiedListID = "unified"
+const unifiedListDescription = "Automated moderation list maintained by Terrarium."
 const oldClusterDescription = "Accounts meeting the configured follower crossover threshold."
 
 const clusterRankingQuery = `
@@ -184,6 +188,16 @@ func (a *Service) setupLists(ctx context.Context, cfg Config) ([]*managedList, e
 		return nil
 	}
 
+	type clusterRuleRow struct {
+		cluster        string
+		kind           listKind
+		threshold      int
+		includeTargets int
+		targetPDS      string
+	}
+	var rules []clusterRuleRow
+	var analyticsGroups []analyticsCluster
+
 	// 1. Trifolium clusters.
 	clusterIDs := make([]string, 0, len(cfg.Clusters))
 	for id := range cfg.Clusters {
@@ -194,29 +208,49 @@ func (a *Service) setupLists(ctx context.Context, cfg Config) ([]*managedList, e
 		c := cfg.Clusters[id]
 		listID := trifoliumListID(id)
 		groups[listID] = map[string]bool{}
+		targets := make([]string, 0, len(c.Accounts))
 		for _, actor := range c.Accounts {
 			did, err := resolveDID(actor)
 			if err != nil {
 				return nil, fmt.Errorf("cluster %q resolve %s: %w", id, actor, err)
 			}
+			if !groups[listID][did] {
+				targets = append(targets, did)
+			}
 			groups[listID][did] = true
 			followTargets[did] = true
 		}
+		sort.Strings(targets)
 		if c.Threshold > len(groups[listID]) {
 			slog.Warn("threshold exceeds distinct watched accounts", "cluster", id, "threshold", c.Threshold, "accounts", len(groups[listID]))
 		}
-		uri := TrifoliumListURI(a.owner, id)
-		if err := claimURI(listID, uri); err != nil {
-			return nil, err
-		}
-		lists = append(lists, &managedList{
-			svc:            a,
-			id:             listID,
-			analyticsID:    id,
+		rules = append(rules, clusterRuleRow{
+			cluster:        listID,
 			kind:           kindTrifolium,
-			listURI:        uri,
 			threshold:      c.Threshold,
-			includeTargets: true,
+			includeTargets: 1,
+		})
+		uri := cfg.OutputList
+		if uri == "" {
+			uri = TrifoliumListURI(a.owner, id)
+			if err := claimURI(listID, uri); err != nil {
+				return nil, err
+			}
+			lists = append(lists, &managedList{
+				svc:            a,
+				id:             listID,
+				analyticsID:    id,
+				kind:           kindTrifolium,
+				listURI:        uri,
+				threshold:      c.Threshold,
+				includeTargets: true,
+			})
+		}
+		analyticsGroups = append(analyticsGroups, analyticsCluster{
+			ID:        id,
+			List:      uri,
+			Targets:   targets,
+			Threshold: c.Threshold,
 		})
 	}
 
@@ -234,48 +268,102 @@ func (a *Service) setupLists(ctx context.Context, cfg Config) ([]*managedList, e
 		listID := helixListID(did)
 		groups[listID] = map[string]bool{did: true}
 		followTargets[did] = true
-		uri := h.ListURI
-		if uri == "" {
-			uri = HelixListURI(a.owner, did)
-		}
-		if err := claimURI(listID, uri); err != nil {
-			return nil, err
-		}
-		lists = append(lists, &managedList{
-			svc:            a,
-			id:             listID,
+		rules = append(rules, clusterRuleRow{
+			cluster:        listID,
 			kind:           kindHelix,
-			listURI:        uri,
 			threshold:      1,
-			includeTargets: false,
-			targetActor:    did,
+			includeTargets: 0,
 		})
+		if cfg.OutputList == "" {
+			uri := h.ListURI
+			if uri == "" {
+				uri = HelixListURI(a.owner, did)
+			}
+			if err := claimURI(listID, uri); err != nil {
+				return nil, err
+			}
+			lists = append(lists, &managedList{
+				svc:            a,
+				id:             listID,
+				kind:           kindHelix,
+				listURI:        uri,
+				threshold:      1,
+				includeTargets: false,
+				targetActor:    did,
+			})
+		}
 	}
 
 	// 3. Capensis PDS lists.
 	for _, p := range cfg.PDSes {
 		listID := capensisListID(p.PDS)
 		pdsTargets[p.PDS] = true
-		uri := p.ListURI
-		if uri == "" {
-			uri = CapensisListURI(a.owner, p.PDS)
-		}
-		if err := claimURI(listID, uri); err != nil {
-			return nil, err
-		}
-		lists = append(lists, &managedList{
-			svc:       a,
-			id:        listID,
+		rules = append(rules, clusterRuleRow{
+			cluster:   listID,
 			kind:      kindCapensis,
-			listURI:   uri,
 			targetPDS: p.PDS,
 		})
+		if cfg.OutputList == "" {
+			uri := p.ListURI
+			if uri == "" {
+				uri = CapensisListURI(a.owner, p.PDS)
+			}
+			if err := claimURI(listID, uri); err != nil {
+				return nil, err
+			}
+			lists = append(lists, &managedList{
+				svc:       a,
+				id:        listID,
+				kind:      kindCapensis,
+				listURI:   uri,
+				targetPDS: p.PDS,
+			})
+		}
+	}
+
+	// 4. Unified output list (when configured, all rules + Cordata posts union into one list).
+	var unifiedPosts []string
+	if cfg.OutputList != "" {
+		if err := claimURI(unifiedListID, cfg.OutputList); err != nil {
+			return nil, err
+		}
+		rawPosts := append([]string(nil), cfg.Posts...)
+		for _, group := range postGroupsFromMap(cfg.PostLists) {
+			rawPosts = append(rawPosts, group.Posts...)
+		}
+		if len(rawPosts) > 0 {
+			parsedPosts, err := cordata.ParsePosts(rawPosts)
+			if err != nil {
+				return nil, fmt.Errorf("resolve unified posts: %w", err)
+			}
+			seenPost := map[string]bool{}
+			for _, u := range parsedPosts {
+				did, err := resolveDID(u.Authority().String())
+				if err != nil {
+					return nil, fmt.Errorf("resolve post author %s: %w", u.Authority(), err)
+				}
+				canonical := "at://" + did + "/" + u.Collection().String() + "/" + u.RecordKey().String()
+				if !seenPost[canonical] {
+					seenPost[canonical] = true
+					unifiedPosts = append(unifiedPosts, canonical)
+				}
+			}
+			sort.Strings(unifiedPosts)
+		}
+		lists = []*managedList{{
+			svc:     a,
+			id:      unifiedListID,
+			kind:    kindUnified,
+			listURI: cfg.OutputList,
+		}}
 	}
 
 	err := a.transaction(ctx, func(tx *sql.Tx) error {
-		for id, targetSet := range groups {
-			if err := reverifyListMembers(tx, id, targetSet); err != nil {
-				return err
+		if cfg.OutputList == "" {
+			for id, targetSet := range groups {
+				if err := reverifyListMembers(tx, id, targetSet); err != nil {
+					return err
+				}
 			}
 		}
 		if err := configureStore(tx, a.owner, followTargets, pdsTargets); err != nil {
@@ -291,31 +379,102 @@ func (a *Service) setupLists(ctx context.Context, cfg Config) ([]*managedList, e
 				}
 			}
 		}
+		if _, err := tx.Exec("DELETE FROM cluster_rules"); err != nil {
+			return err
+		}
+		for _, r := range rules {
+			if _, err := tx.Exec("INSERT INTO cluster_rules(cluster,kind,threshold,include_targets,target_pds) VALUES(?,?,?,?,?)",
+				r.cluster, string(r.kind), r.threshold, r.includeTargets, r.targetPDS); err != nil {
+				return err
+			}
+		}
+		if err := syncConfiguredPosts(tx, unifiedPosts); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	targetClusters := make(map[string][]string, len(followTargets))
-	for id, targetSet := range groups {
-		for target := range targetSet {
-			targetClusters[target] = append(targetClusters[target], id)
+	pdsClusters := make(map[string][]string, len(pdsTargets))
+	if cfg.OutputList != "" {
+		for target := range followTargets {
+			targetClusters[target] = []string{unifiedListID}
+		}
+		for pds := range pdsTargets {
+			pdsClusters[pds] = []string{unifiedListID}
+		}
+	} else {
+		for id, targetSet := range groups {
+			for target := range targetSet {
+				targetClusters[target] = append(targetClusters[target], id)
+			}
+		}
+		for _, l := range lists {
+			if l.kind == kindCapensis {
+				pdsClusters[l.targetPDS] = append(pdsClusters[l.targetPDS], l.id)
+			}
 		}
 	}
-	pdsClusters := make(map[string][]string, len(pdsTargets))
 	listIDs := make([]string, 0, len(lists))
 	for _, l := range lists {
 		listIDs = append(listIDs, l.id)
-		if l.kind == kindCapensis {
-			pdsClusters[l.targetPDS] = append(pdsClusters[l.targetPDS], l.id)
-		}
 	}
 	a.followTargets = followTargets
 	a.pdsTargets = pdsTargets
 	a.targetClusters = targetClusters
 	a.pdsClusters = pdsClusters
+	a.outputList = cfg.OutputList
+	a.analyticsClusters = analyticsGroups
 	a.publish.init(listIDs)
 	return lists, nil
+}
+
+func syncConfiguredPosts(tx *sql.Tx, posts []string) error {
+	if len(posts) == 0 {
+		_, err := tx.Exec("DELETE FROM post_members; DELETE FROM post_scan_state; DELETE FROM post_uncertain;")
+		return err
+	}
+	active := make(map[string]bool, len(posts))
+	for _, postURI := range posts {
+		active[postURI] = true
+		if _, err := tx.Exec("INSERT OR IGNORE INTO post_scan_state(post_uri,complete) VALUES(?,0)", postURI); err != nil {
+			return err
+		}
+	}
+	rows, err := tx.Query("SELECT post_uri FROM post_scan_state UNION SELECT DISTINCT post_uri FROM post_members UNION SELECT DISTINCT post_uri FROM post_uncertain")
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for rows.Next() {
+		var postURI string
+		if err := rows.Scan(&postURI); err != nil {
+			rows.Close()
+			return err
+		}
+		if !active[postURI] {
+			stale = append(stale, postURI)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, postURI := range stale {
+		for _, query := range []string{
+			"DELETE FROM post_members WHERE post_uri=?",
+			"DELETE FROM post_scan_state WHERE post_uri=?",
+			"DELETE FROM post_uncertain WHERE post_uri=?",
+		} {
+			if _, err := tx.Exec(query, postURI); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func reverifyListMembers(tx *sql.Tx, listID string, targets map[string]bool) error {
@@ -348,6 +507,8 @@ func (l *managedList) ensureMetadata(ctx context.Context) error {
 			err = l.ensureHelixMetadata(ctx, interval)
 		case kindCapensis:
 			err = l.ensureCapensisMetadata(ctx, interval)
+		case kindUnified:
+			err = l.ensureUnifiedMetadata(ctx, interval)
 		}
 		if err != nil {
 			if !errors.Is(err, palustre.ErrListUpdate) {
@@ -545,5 +706,28 @@ func (l *managedList) ensureCapensisMetadata(ctx context.Context, interval time.
 	}
 	l.descriptionRetry = 0
 	l.nextDescription = time.Now().Add(l.svc.pdsRescanInterval)
+	return nil
+}
+
+func (l *managedList) ensureUnifiedMetadata(ctx context.Context, interval time.Duration) error {
+	l.descriptionRetry = palustre.ScanRetryDelay(l.descriptionRetry, interval)
+	l.nextDescription = time.Now().Add(l.descriptionRetry)
+
+	err := l.svc.withOwnerWrite(ctx, func() error {
+		if err := l.svc.api.EnsureUnifiedList(ctx, l.listURI, unifiedListDescription, func(line string) bool {
+			return isClusterDescription(line) || isHelixDescription(line)
+		}, oldClusterDescription); err != nil {
+			return fmt.Errorf("update unified list metadata: %w", err)
+		}
+		if iconErr := l.svc.api.EnsureBotanicalIcon(ctx, l.listURI, palustre.Clover); iconErr != nil {
+			slog.Warn("list icon", "list", l.id, "error", iconErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	l.descriptionRetry = 0
+	l.nextDescription = time.Now().Add(l.svc.rescanInterval)
 	return nil
 }

@@ -250,27 +250,33 @@ func (a *Service) startAnalytics(ctx context.Context, address, path string, list
 	}
 	reader.SetMaxOpenConns(1)
 	api := analyticsAPI{service: a, reader: reader, clusters: map[string]analyticsCluster{}}
-	for _, list := range lists {
-		if list.kind != kindTrifolium {
-			continue
+	if len(a.analyticsClusters) > 0 {
+		for _, group := range a.analyticsClusters {
+			api.clusters[group.ID] = group
 		}
-		group := analyticsCluster{ID: list.analyticsID, List: list.listURI, Threshold: list.threshold, Targets: []string{}}
-		rows, err := reader.Query("SELECT target FROM cluster_targets WHERE cluster=? ORDER BY target", list.id)
-		if err == nil {
-			for rows.Next() {
-				var did string
-				if err = rows.Scan(&did); err != nil {
-					break
-				}
-				group.Targets = append(group.Targets, did)
+	} else {
+		for _, list := range lists {
+			if list.kind != kindTrifolium {
+				continue
 			}
-			err = errors.Join(err, rows.Err(), rows.Close())
+			group := analyticsCluster{ID: list.analyticsID, List: list.listURI, Threshold: list.threshold, Targets: []string{}}
+			rows, err := reader.Query("SELECT target FROM cluster_targets WHERE cluster=? ORDER BY target", list.id)
+			if err == nil {
+				for rows.Next() {
+					var did string
+					if err = rows.Scan(&did); err != nil {
+						break
+					}
+					group.Targets = append(group.Targets, did)
+				}
+				err = errors.Join(err, rows.Err(), rows.Close())
+			}
+			if err != nil {
+				reader.Close()
+				return nil, err
+			}
+			api.clusters[group.ID] = group
 		}
-		if err != nil {
-			reader.Close()
-			return nil, err
-		}
-		api.clusters[group.ID] = group
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
@@ -288,6 +294,7 @@ func (a *Service) startAnalytics(ctx context.Context, address, path string, list
 		writeAnalyticsJSON(w, map[string]any{"clusters": groups})
 	})
 	mux.HandleFunc("GET /api/v1/target-labels", api.targetLabels())
+	mux.HandleFunc("GET /api/v1/explain", api.explain)
 	mux.HandleFunc("POST /api/v1/preview", api.preview)
 	server := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return scanCtx },
@@ -451,7 +458,19 @@ func (api *analyticsAPI) project(ctx context.Context, base analyticsCluster, req
 		return result, err
 	}
 	defer tx.Rollback()
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM published WHERE cluster=?", trifoliumListID(base.ID)).Scan(&result.Published); err != nil {
+	if api.service.outputList != "" {
+		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM published p
+WHERE p.cluster=?1 AND p.did<>?2
+  AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.actor=?2 AND e.target=p.did)
+  AND (
+    EXISTS (SELECT 1 FROM cluster_targets t WHERE t.cluster=?3 AND t.target=p.did)
+    OR (SELECT count(DISTINCT e.target) FROM qualifying_follows e JOIN cluster_targets t USING(target)
+        WHERE t.cluster=?3 AND e.actor=p.did) >= ?4
+  )`, unifiedListID, api.service.owner, trifoliumListID(base.ID), base.Threshold).Scan(&result.Published)
+	} else {
+		err = tx.QueryRowContext(ctx, "SELECT count(*) FROM published WHERE cluster=?", trifoliumListID(base.ID)).Scan(&result.Published)
+	}
+	if err != nil {
 		return result, err
 	}
 	var pending bool
@@ -561,6 +580,184 @@ OR EXISTS(SELECT 1 FROM discovery_schedule WHERE target IN(SELECT value FROM jso
 		return slices.Compare(a.Targets, b.Targets)
 	})
 	return result, nil
+}
+
+type clusterExplanation struct {
+	Cluster         string   `json:"cluster"`
+	Kind            string   `json:"kind"`
+	Threshold       int      `json:"threshold"`
+	IsWatchedTarget bool     `json:"isWatchedTarget"`
+	MatchedTargets  []string `json:"matchedTargets"`
+	Eligible        bool     `json:"eligible"`
+}
+
+type accountExplanation struct {
+	DID           string               `json:"did"`
+	OutputList    string               `json:"outputList,omitempty"`
+	PublishedIn   []string             `json:"publishedIn"`
+	OwnerExcluded bool                 `json:"ownerExcluded"`
+	Clusters      []clusterExplanation `json:"clusters"`
+	PDSes         []string             `json:"pdses"`
+	Posts         []string             `json:"posts"`
+}
+
+func (api *analyticsAPI) explain(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("did")), "@")
+	if raw == "" {
+		http.Error(w, "Provide ?did=<did-or-handle>.", 400)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	did := raw
+	if _, err := syntax.ParseDID(did); err != nil {
+		handle, err := syntax.ParseHandle(raw)
+		if err != nil {
+			http.Error(w, "Expected a valid DID or handle.", 400)
+			return
+		}
+		doc, _, err := api.service.api.CachedDID(ctx, handle.Normalize().String())
+		if err != nil || doc.DID == "" {
+			resolved, resErr := api.service.api.Resolve(ctx, handle.Normalize().String())
+			if resErr != nil {
+				http.Error(w, "Could not resolve handle.", 502)
+				return
+			}
+			did = resolved.DID
+		} else {
+			did = doc.DID
+		}
+	}
+	out, err := api.explainAccount(ctx, did)
+	if err != nil {
+		slog.Warn("explain account", "did", did, "error", err)
+		http.Error(w, "Could not read account explanation.", 503)
+		return
+	}
+	writeAnalyticsJSON(w, out)
+}
+
+func (api *analyticsAPI) explainAccount(ctx context.Context, did string) (accountExplanation, error) {
+	out := accountExplanation{
+		DID:         did,
+		OutputList:  api.service.outputList,
+		PublishedIn: []string{},
+		Clusters:    []clusterExplanation{},
+		PDSes:       []string{},
+		Posts:       []string{},
+	}
+	tx, err := api.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+
+	if err := tx.QueryRowContext(ctx, `SELECT ?1=?2 OR EXISTS(SELECT 1 FROM edges WHERE actor=?2 AND target=?1)`, did, api.service.owner).Scan(&out.OwnerExcluded); err != nil {
+		return out, err
+	}
+	pubRows, err := tx.QueryContext(ctx, "SELECT cluster FROM published WHERE did=? ORDER BY cluster", did)
+	if err != nil {
+		return out, err
+	}
+	for pubRows.Next() {
+		var cluster string
+		if err := pubRows.Scan(&cluster); err != nil {
+			pubRows.Close()
+			return out, err
+		}
+		out.PublishedIn = append(out.PublishedIn, cluster)
+	}
+	if err := errors.Join(pubRows.Err(), pubRows.Close()); err != nil {
+		return out, err
+	}
+
+	ruleRows, err := tx.QueryContext(ctx, "SELECT cluster,kind,threshold,include_targets,target_pds FROM cluster_rules ORDER BY cluster")
+	if err != nil {
+		return out, err
+	}
+	type rule struct {
+		cluster, kind, targetPDS string
+		threshold                int
+		includeTargets           bool
+	}
+	var rules []rule
+	for ruleRows.Next() {
+		var r rule
+		var inc int
+		if err := ruleRows.Scan(&r.cluster, &r.kind, &r.threshold, &inc, &r.targetPDS); err != nil {
+			ruleRows.Close()
+			return out, err
+		}
+		r.includeTargets = inc != 0
+		rules = append(rules, r)
+	}
+	if err := errors.Join(ruleRows.Err(), ruleRows.Close()); err != nil {
+		return out, err
+	}
+
+	for _, r := range rules {
+		if r.kind == string(kindCapensis) {
+			var member bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pds_members WHERE pds=? AND did=?)", r.targetPDS, did).Scan(&member); err != nil {
+				return out, err
+			}
+			if member {
+				out.PDSes = append(out.PDSes, r.targetPDS)
+			}
+			continue
+		}
+		var isTarget bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM cluster_targets WHERE cluster=? AND target=?)", r.cluster, did).Scan(&isTarget); err != nil {
+			return out, err
+		}
+		matchedRows, err := tx.QueryContext(ctx, `SELECT DISTINCT e.target FROM qualifying_follows e JOIN cluster_targets t USING(target) WHERE t.cluster=? AND e.actor=? ORDER BY e.target`, r.cluster, did)
+		if err != nil {
+			return out, err
+		}
+		var matched []string
+		for matchedRows.Next() {
+			var target string
+			if err := matchedRows.Scan(&target); err != nil {
+				matchedRows.Close()
+				return out, err
+			}
+			matched = append(matched, target)
+		}
+		if err := errors.Join(matchedRows.Err(), matchedRows.Close()); err != nil {
+			return out, err
+		}
+		eligible := (r.includeTargets && isTarget) || ((r.includeTargets || !isTarget) && len(matched) >= r.threshold)
+		if isTarget || len(matched) > 0 {
+			if matched == nil {
+				matched = []string{}
+			}
+			out.Clusters = append(out.Clusters, clusterExplanation{
+				Cluster:         r.cluster,
+				Kind:            r.kind,
+				Threshold:       r.threshold,
+				IsWatchedTarget: isTarget,
+				MatchedTargets:  matched,
+				Eligible:        eligible,
+			})
+		}
+	}
+
+	postRows, err := tx.QueryContext(ctx, "SELECT post_uri FROM post_members WHERE did=? ORDER BY post_uri", did)
+	if err != nil {
+		return out, err
+	}
+	for postRows.Next() {
+		var postURI string
+		if err := postRows.Scan(&postURI); err != nil {
+			postRows.Close()
+			return out, err
+		}
+		out.Posts = append(out.Posts, postURI)
+	}
+	if err := errors.Join(postRows.Err(), postRows.Close()); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func addSample(sample *[]string, raw string) error {

@@ -95,6 +95,93 @@ WHERE NOT EXISTS (SELECT 1 FROM scans WHERE did=?3)
   AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN pds_checks pc ON pc.did=w.did WHERE w.cluster=?2 AND w.did=c.did)
 ORDER BY c.did LIMIT 1`
 
+const unifiedEligibleCheck = `(
+    EXISTS (SELECT 1 FROM cluster_rules r JOIN cluster_targets t USING(cluster) WHERE r.include_targets=1 AND t.target=%[1]s)
+    OR EXISTS (
+        SELECT 1 FROM cluster_rules r
+        WHERE r.kind IN ('trifolium','helix')
+          AND (r.include_targets=1 OR NOT EXISTS (SELECT 1 FROM cluster_targets w WHERE w.cluster=r.cluster AND w.target=%[1]s))
+          AND (SELECT count(DISTINCT e.target) FROM qualifying_follows e JOIN cluster_targets t USING(target)
+               WHERE t.cluster=r.cluster AND e.actor=%[1]s) >= r.threshold
+    )
+    OR EXISTS (SELECT 1 FROM cluster_rules r JOIN pds_members m ON m.pds=r.target_pds WHERE r.kind='capensis' AND m.did=%[1]s)
+    OR EXISTS (SELECT 1 FROM post_members pm WHERE pm.did=%[1]s)
+)`
+
+var (
+	nextUnifiedRemove = fmt.Sprintf(`
+WITH candidates(did) AS (
+    SELECT did FROM published WHERE cluster=?2
+    UNION
+    SELECT did FROM pending WHERE cluster=?2
+)
+SELECT c.did FROM candidates c
+WHERE (
+    c.did=?1
+    OR EXISTS (SELECT 1 FROM edges e WHERE e.actor=?1 AND e.target=c.did)
+    OR (
+        NOT EXISTS (SELECT 1 FROM audit_wait w JOIN scans s ON s.did=w.did WHERE w.cluster=?2 AND w.did=c.did)
+        AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN pds_checks pc ON pc.did=w.did WHERE w.cluster=?2 AND w.did=c.did)
+        AND NOT EXISTS (SELECT 1 FROM post_scan_state WHERE complete=0)
+        AND NOT EXISTS (SELECT 1 FROM post_uncertain u WHERE u.did=c.did)
+        AND NOT %s
+    )
+)
+  AND NOT EXISTS (SELECT 1 FROM retries r WHERE r.cluster=?2 AND r.did=c.did AND r.due>unixepoch())
+ORDER BY (c.did=?1 OR EXISTS (SELECT 1 FROM edges e WHERE e.actor=?1 AND e.target=c.did)) DESC, c.did LIMIT 1`,
+		fmt.Sprintf(unifiedEligibleCheck, "c.did"))
+
+	unifiedBeforeWriteCheck = fmt.Sprintf(`SELECT ?1<>?2
+AND NOT EXISTS (SELECT 1 FROM edges WHERE actor=?2 AND target=?1)
+AND %s,
+EXISTS (SELECT 1 FROM scans WHERE did=?2)`, fmt.Sprintf(unifiedEligibleCheck, "?1"))
+
+	clearEligibleUnifiedAuditWait = fmt.Sprintf(`DELETE FROM audit_wait
+WHERE cluster=?2
+  AND did<>?1
+  AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.actor=?1 AND e.target=audit_wait.did)
+  AND %s`, fmt.Sprintf(unifiedEligibleCheck, "audit_wait.did"))
+)
+
+const nextUnifiedAdd = `
+WITH eligible(did) AS (
+    SELECT t.target AS did
+    FROM cluster_rules r JOIN cluster_targets t USING(cluster)
+    WHERE r.include_targets=1 AND t.target<>?1
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.actor=?1 AND e.target=t.target)
+    UNION
+    SELECT q.actor AS did
+    FROM cluster_rules r
+    JOIN cluster_targets t USING(cluster)
+    JOIN qualifying_follows q USING(target)
+    WHERE r.kind IN ('trifolium','helix') AND q.actor<>?1
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.actor=?1 AND e.target=q.actor)
+      AND (r.include_targets=1 OR NOT EXISTS (SELECT 1 FROM cluster_targets w WHERE w.cluster=r.cluster AND w.target=q.actor))
+    GROUP BY r.cluster, q.actor
+    HAVING count(DISTINCT q.target) >= r.threshold
+    UNION
+    SELECT m.did
+    FROM cluster_rules r JOIN pds_members m ON m.pds=r.target_pds
+    WHERE r.kind='capensis' AND m.did<>?1
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.actor=?1 AND e.target=m.did)
+    UNION
+    SELECT pm.did
+    FROM post_members pm
+    WHERE pm.did<>?1
+      AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.actor=?1 AND e.target=pm.did)
+),
+candidates(did) AS (
+    SELECT did FROM eligible WHERE NOT EXISTS (SELECT 1 FROM published p WHERE p.cluster=?2 AND p.did=eligible.did)
+    UNION
+    SELECT p.did FROM pending p WHERE p.cluster=?2 AND p.did IN (SELECT did FROM eligible)
+)
+SELECT c.did FROM candidates c
+WHERE NOT EXISTS (SELECT 1 FROM scans WHERE did=?1)
+  AND NOT EXISTS (SELECT 1 FROM retries r WHERE r.cluster=?2 AND r.did=c.did AND r.due>unixepoch())
+  AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN scans s ON s.did=w.did WHERE w.cluster=?2 AND w.did=c.did)
+  AND NOT EXISTS (SELECT 1 FROM audit_wait w JOIN pds_checks pc ON pc.did=w.did WHERE w.cluster=?2 AND w.did=c.did)
+ORDER BY (EXISTS (SELECT 1 FROM cluster_rules r JOIN cluster_targets t USING(cluster) WHERE r.include_targets=1 AND t.target=c.did)) DESC, c.did LIMIT 1`
+
 // auditMembers performs ONE owner app.bsky.graph.listitem walk across ALL
 // managed Capensis, Helix, and Trifolium lists and updates local items,
 // pending reconciliation rows, and audit_wait verification guards atomically.
@@ -140,6 +227,12 @@ CREATE INDEX observed_by_did ON observed_items(cluster,did)`); err != nil {
 			}
 		}
 		for _, l := range lists {
+			if l.kind == kindUnified {
+				if err := a.auditUnifiedList(tx, l.id); err != nil {
+					return err
+				}
+				continue
+			}
 			// Guard existing remote members not yet in published so a fresh/restored DB
 			// verifies eligibility before deciding whether to remove them.
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO audit_wait
@@ -185,6 +278,163 @@ SELECT cluster,did FROM published WHERE cluster=? EXCEPT SELECT cluster,did FROM
 	})
 }
 
+func (a *Service) auditUnifiedList(tx *sql.Tx, listID string) error {
+	// Guard newly observed remote members until eligibility is verified across all rules.
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO audit_wait
+SELECT DISTINCT cluster,did FROM observed_items WHERE cluster=?
+EXCEPT SELECT cluster,did FROM published
+EXCEPT SELECT cluster,did FROM pending`, listID); err != nil {
+		return err
+	}
+	// Mark single-copy remote items confirmed present on the owner's PDS as
+	// published directly so adopting a large list avoids thousands of redundant
+	// per-item getRecord round-trips; multi-copy duplicates still go to pending.
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO published(cluster,did)
+SELECT cluster,did FROM observed_items WHERE cluster=?
+GROUP BY cluster,did HAVING count(*)=1`, listID); err != nil {
+		return err
+	}
+	for _, query := range []string{
+		`INSERT OR IGNORE INTO pending
+SELECT cluster,did FROM observed_items WHERE cluster=?
+GROUP BY cluster,did HAVING count(*)>1`,
+		`INSERT OR IGNORE INTO pending
+SELECT cluster,did FROM published WHERE cluster=? EXCEPT SELECT cluster,did FROM observed_items`,
+		`DELETE FROM items WHERE cluster=? AND NOT EXISTS
+(SELECT 1 FROM observed_items o WHERE o.cluster=items.cluster AND o.rkey=items.rkey AND o.did=items.did)`,
+		`INSERT OR IGNORE INTO items(cluster,did,rkey) SELECT cluster,did,rkey FROM observed_items WHERE cluster=?`,
+	} {
+		if _, err := tx.Exec(query, listID); err != nil {
+			return err
+		}
+	}
+	_, err := a.reconcileUnifiedAuditWait(tx)
+	return err
+}
+
+func (a *Service) reconcileUnifiedAuditWait(tx *sql.Tx) (bool, error) {
+	var incompletePosts bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM post_scan_state WHERE complete=0)").Scan(&incompletePosts); err != nil {
+		return false, err
+	}
+	if incompletePosts {
+		return false, nil
+	}
+	res, err := tx.Exec(clearEligibleUnifiedAuditWait, a.owner, unifiedListID)
+	if err != nil {
+		return false, err
+	}
+	changed, _ := res.RowsAffected()
+	if len(a.followTargets) > 0 {
+		res, err := tx.Exec(`INSERT OR IGNORE INTO scans(did)
+SELECT w.did FROM audit_wait w WHERE w.cluster=?
+  AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.cluster=w.cluster AND p.did=w.did)`, unifiedListID)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			changed += n
+		}
+	}
+	if len(a.pdsTargets) > 0 {
+		res, err := tx.Exec(`INSERT OR IGNORE INTO pds_checks(did)
+SELECT w.did FROM audit_wait w WHERE w.cluster=?
+  AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.cluster=w.cluster AND p.did=w.did)`, unifiedListID)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			changed += n
+		}
+	}
+	if len(a.followTargets) == 0 && len(a.pdsTargets) == 0 {
+		res, err := tx.Exec("DELETE FROM audit_wait WHERE cluster=?", unifiedListID)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			changed += n
+		}
+	}
+	return changed > 0, nil
+}
+
+// syncPostMembers persists one Cordata post's verified reactor snapshot into
+// SQLite when Terrarium is publishing to a single unified output list.
+func (a *Service) syncPostMembers(ctx context.Context, postURI string, members, uncertain map[string]bool, complete bool) error {
+	dirty := false
+	err := a.transaction(ctx, func(tx *sql.Tx) error {
+		var tracked bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM post_scan_state WHERE post_uri=?)", postURI).Scan(&tracked); err != nil || !tracked {
+			return err
+		}
+		for did := range members {
+			res, err := tx.Exec("INSERT OR IGNORE INTO post_members(post_uri,did) VALUES(?,?)", postURI, did)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				dirty = true
+			}
+		}
+		if complete {
+			existing, err := queryStringSet(tx, "SELECT did FROM post_members WHERE post_uri=?", postURI)
+			if err != nil {
+				return err
+			}
+			for did := range existing {
+				if !members[did] && !uncertain[did] {
+					if _, err := tx.Exec("DELETE FROM post_members WHERE post_uri=? AND did=?", postURI, did); err != nil {
+						return err
+					}
+					dirty = true
+				}
+			}
+		}
+		prevUncertain, err := queryStringSet(tx, "SELECT did FROM post_uncertain WHERE post_uri=?", postURI)
+		if err != nil {
+			return err
+		}
+		for did := range prevUncertain {
+			if !uncertain[did] {
+				if _, err := tx.Exec("DELETE FROM post_uncertain WHERE post_uri=? AND did=?", postURI, did); err != nil {
+					return err
+				}
+				dirty = true
+			}
+		}
+		for did := range uncertain {
+			if !prevUncertain[did] {
+				if _, err := tx.Exec("INSERT OR IGNORE INTO post_uncertain(post_uri,did) VALUES(?,?)", postURI, did); err != nil {
+					return err
+				}
+				dirty = true
+			}
+		}
+		if complete {
+			res, err := tx.Exec("UPDATE post_scan_state SET complete=1 WHERE post_uri=? AND complete=0", postURI)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				dirty = true
+			}
+		}
+		auditChanged, err := a.reconcileUnifiedAuditWait(tx)
+		if err != nil {
+			return err
+		}
+		if auditChanged {
+			dirty = true
+		}
+		return nil
+	})
+	if err == nil && dirty {
+		a.markClusterPublishDirty(unifiedListID)
+	}
+	return err
+}
+
 func (a *Service) markAllPublishDirty() {
 	a.publish.markAll()
 }
@@ -202,6 +452,14 @@ func (a *Service) markClusterPublishDirty(clusterID string) {
 }
 
 func (l *managedList) nextDueChange(ctx context.Context, include bool) (did string, err error) {
+	if l.kind == kindUnified {
+		query := nextUnifiedRemove
+		if include {
+			query = nextUnifiedAdd
+		}
+		err = l.svc.reader().QueryRowContext(ctx, query, l.svc.owner, l.id).Scan(&did)
+		return did, err
+	}
 	if l.kind == kindCapensis {
 		query := nextCapensisRemove
 		if include {
@@ -239,6 +497,16 @@ func (l *managedList) publishOne(ctx context.Context, include bool) error {
 
 	check := func(ctx context.Context) error {
 		var eligible, ownerScanning bool
+		if l.kind == kindUnified {
+			err := l.svc.reader().QueryRowContext(ctx, unifiedBeforeWriteCheck, did, l.svc.owner).Scan(&eligible, &ownerScanning)
+			if err != nil {
+				return err
+			}
+			if eligible != include || (include && ownerScanning) {
+				return sql.ErrNoRows
+			}
+			return nil
+		}
 		if l.kind == kindCapensis {
 			err := l.svc.reader().QueryRowContext(ctx, `SELECT ?1<>?2
 AND NOT EXISTS(SELECT 1 FROM edges WHERE actor=?2 AND target=?1)

@@ -411,7 +411,9 @@ func (a *Service) verifyPDSCheck(ctx context.Context, pdses []string) error {
 				dirtyPDSes[pds] = true
 			}
 		}
-		clearedAudit, err := queryStringSet(tx, "DELETE FROM audit_wait WHERE did=? AND cluster LIKE 'capensis:%' RETURNING cluster", j.did)
+		clearedAudit, err := queryStringSet(tx, `DELETE FROM audit_wait
+WHERE did=?1 AND (cluster LIKE 'capensis:%' OR (cluster='unified' AND NOT EXISTS (SELECT 1 FROM scans WHERE did=?1)))
+RETURNING cluster`, j.did)
 		if err != nil {
 			return err
 		}
