@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: DeterminateSystems/determinate-nix-action@v3.24.2
+      - uses: DeterminateSystems/determinate-nix-action@v3.25.0
       - run: nix flake check
       - run: nix develop -c sh scripts/test-charts.sh
       - name: Verify generated code
