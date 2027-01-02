@@ -12,7 +12,7 @@ RUN bun install --frozen-lockfile
 COPY dashboard/web/ ./
 RUN bun run build
 
-FROM alpine:3.24.4
+FROM alpine:3.25.1
 RUN apk add --no-cache ca-certificates
 COPY --from=build /dashboard /usr/local/bin/dashboard
 COPY --from=web /web/dist /app/web

@@ -5,7 +5,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /helix ./cmd/helix
 
-FROM alpine:3.24.4
+FROM alpine:3.25.1
 RUN apk add --no-cache ca-certificates && adduser -D -u 10001 helix && mkdir /data && chown helix /data
 COPY --from=build /helix /usr/local/bin/helix
 COPY LICENSE /usr/share/licenses/helix/LICENSE
